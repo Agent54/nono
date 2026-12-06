@@ -292,6 +292,45 @@ pub(crate) struct ExecutionFlags {
         std::collections::BTreeMap<String, crate::command_policy::ApprovalBackendConfig>,
     /// Default routing for `approval_backends`.
     pub(crate) approval_defaults: Option<crate::command_policy::ApprovalDefaultsConfig>,
+    /// Webhook that answers the post-exit denied-paths review instead of the
+    /// terminal screen. `None` keeps the terminal screen (or, with
+    /// backend-only prompts, skips the review).
+    pub(crate) denial_review: Option<crate::approval_runtime::ReviewWebhook>,
+}
+
+/// Find the webhook that answers the denied-paths review for `prepared`.
+fn resolve_denial_review(
+    prepared: &crate::sandbox_prepare::PreparedSandbox,
+) -> Result<Option<crate::approval_runtime::ReviewWebhook>> {
+    let no_backends = std::collections::BTreeMap::new();
+    let command_policies = prepared.command_policies.as_ref();
+    let surfaces = [
+        (
+            &prepared.approval_backends,
+            prepared
+                .approval_defaults
+                .as_ref()
+                .and_then(|d| d.backend.as_deref()),
+        ),
+        (
+            command_policies.map_or(&no_backends, |c| &c.approval_backends),
+            command_policies.and_then(|c| c.approval_defaults.backend.as_deref()),
+        ),
+        (
+            &prepared.network_approval_backends,
+            prepared
+                .network_approval_defaults
+                .as_ref()
+                .and_then(|d| d.backend.as_deref()),
+        ),
+    ];
+    match crate::approval_runtime::resolve_general_backend(
+        prepared.review_backend.as_deref(),
+        &surfaces,
+    )? {
+        Some((backends, name)) => crate::approval_runtime::ReviewWebhook::resolve(backends, &name),
+        None => Ok(None),
+    }
 }
 
 impl ExecutionFlags {
@@ -365,6 +404,7 @@ impl ExecutionFlags {
             resolved_command_binaries: prepared.resolved_command_binaries.clone(),
             approval_backends: prepared.approval_backends.clone(),
             approval_defaults: prepared.approval_defaults.clone(),
+            denial_review: resolve_denial_review(prepared)?,
         })
     }
 }

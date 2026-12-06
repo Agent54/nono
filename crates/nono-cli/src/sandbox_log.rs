@@ -105,10 +105,22 @@ struct ViolationFilter {
     pid: Option<i32>,
     process_name: Option<String>,
     mediated: Option<MediatedPids>,
+    /// Seatbelt `(with message ...)` tag of the session sandbox. A kernel
+    /// denial carrying it came from a process in this sandbox, whatever its
+    /// PID or name, including descendants that have already exited.
+    tag: Option<String>,
 }
 
 #[cfg(target_os = "macos")]
 impl ViolationFilter {
+    /// Whether `message_tail` (the lines after the first in a kernel denial
+    /// message) is this session's tag.
+    fn matches_tag(&self, message_tail: &str) -> bool {
+        self.tag
+            .as_deref()
+            .is_some_and(|tag| message_tail.lines().any(|line| line.trim() == tag))
+    }
+
     fn matches_pid(&self, pid: i64) -> bool {
         let agent = match self.pid {
             Some(expected) => pid == i64::from(expected),
@@ -140,6 +152,7 @@ pub struct SandboxLogCollector {
     child_pid: i32,
     command_name: Option<String>,
     mediated: Option<MediatedPids>,
+    tag: Option<String>,
     reader_thread: Option<JoinHandle<()>>,
     shared: Arc<Mutex<SharedViolations>>,
 }
@@ -151,6 +164,7 @@ impl SandboxLogCollector {
         child_pid: i32,
         command_name: Option<String>,
         mediated: Option<MediatedPids>,
+        tag: Option<String>,
     ) -> Option<Self> {
         let mut child = match Command::new("/usr/bin/log")
             .args([
@@ -189,6 +203,7 @@ impl SandboxLogCollector {
             pid: Some(child_pid),
             process_name: command_name.clone(),
             mediated: mediated.clone(),
+            tag: tag.clone(),
         };
         let reader_thread = thread::Builder::new()
             .name("nono-sandbox-log".to_string())
@@ -220,6 +235,7 @@ impl SandboxLogCollector {
             child_pid,
             command_name,
             mediated,
+            tag,
             reader_thread: Some(reader_thread),
             shared,
         })
@@ -260,22 +276,63 @@ impl SandboxLogCollector {
         // (e.g. `cat`). The child can exit before the log system delivers
         // the denial event. Fall back to a historical log query which is
         // deterministic — events are already committed by this point.
+        //
+        // With a sandbox tag the historical entries are attributed exactly,
+        // so they are merged even when the stream caught some denials: the
+        // stream starts late and can miss the first and last ones.
+        let tagged = self.tag.is_some();
         if include_historical_fallback
-            && violations.agent.is_empty()
-            && violations.mediated.is_empty()
+            && (tagged || (violations.agent.is_empty() && violations.mediated.is_empty()))
         {
             let filter = ViolationFilter {
                 pid: Some(self.child_pid),
                 process_name: self.command_name.clone(),
                 mediated: self.mediated.clone(),
+                tag: self.tag.clone(),
             };
             if let Some(historical) = collect_historical_violations(&filter) {
-                violations = historical;
+                violations = if tagged {
+                    merge_violations(violations, historical)
+                } else {
+                    historical
+                };
             }
         }
 
         violations
     }
+}
+
+/// Union of two collections, keeping the first occurrence of each
+/// (sandbox, operation, target).
+#[cfg(target_os = "macos")]
+fn merge_violations(
+    first: CollectedViolations,
+    second: CollectedViolations,
+) -> CollectedViolations {
+    let mut seen = BTreeSet::new();
+    let mut merged = CollectedViolations::default();
+    for violation in first.agent.into_iter().chain(second.agent) {
+        let key = (
+            String::new(),
+            violation.operation.clone(),
+            violation.target.clone().unwrap_or_default(),
+        );
+        if seen.insert(key) {
+            merged.agent.push(violation);
+        }
+    }
+    for mediated in first.mediated.into_iter().chain(second.mediated) {
+        let key = (
+            mediated.command.clone(),
+            mediated.violation.operation.clone(),
+            mediated.violation.target.clone().unwrap_or_default(),
+        );
+        if seen.insert(key) {
+            merged.mediated.push(mediated);
+        }
+    }
+    merged
 }
 
 #[cfg(not(target_os = "macos"))]
@@ -327,7 +384,11 @@ fn collect_historical_violations(filter: &ViolationFilter) -> Option<CollectedVi
         // Non-filesystem violations (mach-lookup, signal, etc.) are dropped
         // here because even with pid/name filtering they're noisier and less
         // actionable than file denials.
-        if !violation.operation.starts_with("file-") {
+        // `forbidden-exec-sugid` is kept: a refused setuid exec otherwise
+        // leaves only a bare EPERM with no denied path to explain it.
+        if !violation.operation.starts_with("file-")
+            && violation.operation != "forbidden-exec-sugid"
+        {
             continue;
         }
         if !shared.push(filter, pid, violation) {
@@ -412,10 +473,17 @@ fn parse_violation_value(
         return event_metadata_violation;
     }
 
+    // Only the kernel's own Sandbox lines are trusted to carry the session
+    // tag; any process can write a log line under a sandbox subsystem.
+    let from_kernel = value.get("processID").and_then(Value::as_i64) == Some(0)
+        && value
+            .get("senderImagePath")
+            .and_then(Value::as_str)
+            .is_some_and(|path| path.contains("/Sandbox"));
     let event_violation = value
         .get("eventMessage")
         .and_then(Value::as_str)
-        .and_then(|message| parse_attributed_event_message(filter, message));
+        .and_then(|message| parse_tagged_event_message(filter, message, from_kernel));
 
     // None of the candidates exposed a structured target above. Prefer any
     // remaining candidate that still carries a target (e.g. an `eventMessage`
@@ -466,14 +534,26 @@ fn parse_event_message(filter: &ViolationFilter, message: &str) -> Option<Sandbo
     parse_attributed_event_message(filter, message).map(|(_, violation)| violation)
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(all(test, target_os = "macos"))]
 fn parse_attributed_event_message(
     filter: &ViolationFilter,
     message: &str,
 ) -> Option<(i64, SandboxViolation)> {
+    parse_tagged_event_message(filter, message, false)
+}
+
+#[cfg(target_os = "macos")]
+fn parse_tagged_event_message(
+    filter: &ViolationFilter,
+    message: &str,
+    from_kernel: bool,
+) -> Option<(i64, SandboxViolation)> {
     // Format: "Sandbox: processname(PID) deny(N) operation target"
     // or:     "N duplicate reports for Sandbox: processname(PID) deny(N) operation target"
-    let first_line = message.lines().next()?.trim();
+    // A tagged sandbox adds its `(with message ...)` text on the next line.
+    let (first_line, tail) = message.split_once('\n').unwrap_or((message, ""));
+    let first_line = first_line.trim();
+    let tagged = from_kernel && filter.matches_tag(tail);
     let sandbox_line = first_line
         .split_once("Sandbox: ")
         .map(|(_, suffix)| suffix)
@@ -490,7 +570,8 @@ fn parse_attributed_event_message(
     // Both must be checked: PID alone misses forked copies under the same
     // executable name, process-name alone would catch unrelated system apps
     // named generically (rare but possible).
-    if !filter.is_unfiltered()
+    if !tagged
+        && !filter.is_unfiltered()
         && !filter.matches_pid(pid)
         && !filter.matches_process_name(process_name)
     {
@@ -521,6 +602,7 @@ mod tests {
             pid: Some(1234),
             process_name: Some("env".to_string()),
             mediated: Some(mediated),
+            tag: None,
         };
         let mut shared = SharedViolations::default();
 
@@ -553,6 +635,7 @@ mod tests {
             pid: Some(1234),
             process_name: None,
             mediated: Some(mediated),
+            tag: None,
         };
         let msg = "Sandbox: Safari(999) deny(1) file-read-data /Users/test/secret";
         assert!(parse_event_message(&filter, msg).is_none());
@@ -563,6 +646,7 @@ mod tests {
             pid: Some(pid),
             process_name: None,
             mediated: None,
+            tag: None,
         }
     }
 
@@ -571,6 +655,7 @@ mod tests {
             pid: None,
             process_name: Some(name.to_string()),
             mediated: None,
+            tag: None,
         }
     }
 
@@ -579,7 +664,50 @@ mod tests {
             pid: Some(pid),
             process_name: Some(name.to_string()),
             mediated: None,
+            tag: None,
         }
+    }
+
+    fn tagged_filter() -> ViolationFilter {
+        ViolationFilter {
+            pid: Some(1234),
+            process_name: Some("node".to_string()),
+            mediated: None,
+            tag: Some("nono-abc".to_string()),
+        }
+    }
+
+    fn kernel_line(message: &str) -> String {
+        serde_json::json!({
+            "processID": 0,
+            "senderImagePath": "/System/Library/Extensions/Sandbox.kext/Contents/MacOS/Sandbox",
+            "eventMessage": message,
+        })
+        .to_string()
+    }
+
+    #[test]
+    fn accepts_tagged_kernel_denial_from_any_descendant() {
+        let line = kernel_line(
+            "Sandbox: mkdir(5555) deny(1) file-write-create /Users/test/.t3/x\nnono-abc",
+        );
+        let violation = parse_violation_line(&tagged_filter(), &line).expect("tagged denial");
+        assert_eq!(violation.operation, "file-write-create");
+        assert_eq!(violation.target.as_deref(), Some("/Users/test/.t3/x"));
+    }
+
+    #[test]
+    fn rejects_other_tags_and_untrusted_senders() {
+        let other = kernel_line("Sandbox: mkdir(5555) deny(1) file-write-create /x\nnono-other");
+        assert!(parse_violation_line(&tagged_filter(), &other).is_none());
+
+        let spoofed = serde_json::json!({
+            "processID": 5555,
+            "subsystem": "com.apple.sandbox.reporting",
+            "eventMessage": "Sandbox: mkdir(5555) deny(1) file-write-create /x\nnono-abc",
+        })
+        .to_string();
+        assert!(parse_violation_line(&tagged_filter(), &spoofed).is_none());
     }
 
     #[test]

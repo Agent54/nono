@@ -20,6 +20,17 @@ pub fn review_and_restore(
 ) -> Result<bool> {
     let t = theme::current();
     let stdin = std::io::stdin();
+    if crate::prompt_mode::backend_only() {
+        eprintln!(
+            "{} {}",
+            theme::fg("nono", t.brand).bold(),
+            theme::fg(
+                "Restore review skipped (prompts are backend-only). Use `nono rollback` to restore.",
+                t.subtext
+            )
+        );
+        return Ok(false);
+    }
     if !stdin.is_terminal() {
         return Ok(false);
     }

@@ -702,6 +702,8 @@ pub struct DiagnosticFormatter<'a> {
     /// The session ran in an isolated network namespace (NEP-0004), where
     /// `--allow-net` is a configuration error.
     network_isolated: bool,
+    /// List every mediated-command denial instead of the first few (`-v`).
+    list_all_mediated_violations: bool,
 }
 
 impl<'a> DiagnosticFormatter<'a> {
@@ -732,7 +734,15 @@ impl<'a> DiagnosticFormatter<'a> {
             session_diagnostics: &[],
             network_denials: Vec::new(),
             network_isolated: false,
+            list_all_mediated_violations: false,
         }
+    }
+
+    /// List every mediated-command denial in the footer.
+    #[must_use]
+    pub fn with_all_mediated_violations(mut self, all: bool) -> Self {
+        self.list_all_mediated_violations = all;
+        self
     }
 
     /// Set the diagnostic mode (standard or supervised).
@@ -1457,11 +1467,16 @@ impl<'a> DiagnosticFormatter<'a> {
             // runtime probes are denied there too. List the likely culprits
             // first and cap the rest.
             violations.sort_by_key(|violation| mediated_violation_rank(violation));
-            let shown = violations.len().min(MAX_MEDIATED_VIOLATIONS_SHOWN);
+            let shown = if self.list_all_mediated_violations {
+                violations.len()
+            } else {
+                violations.len().min(MAX_MEDIATED_VIOLATIONS_SHOWN)
+            };
             format_non_fs_violations(lines, &violations[..shown]);
             if violations.len() > shown {
                 lines.push(format!(
-                    "[nono]   + {} more denied operation(s) in that sandbox",
+                    "[nono]   + {} more denied operation(s) in that sandbox \
+                     (run with -v to list them, or see mediated_violations in --diagnostics-json)",
                     violations.len() - shown
                 ));
             }

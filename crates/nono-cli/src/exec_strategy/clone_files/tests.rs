@@ -64,6 +64,7 @@ fn config(caps: &CapabilitySet, filesystem: bool, proxy: bool) -> ExecConfig<'_>
         suppressed_system_service_operations: &[],
         startup_timeout: None,
         show_approval_view: true,
+        denial_review: None,
         seccomp_policy: SeccompPolicy {
             capability_elevation: filesystem,
             proxy_fallback: proxy,

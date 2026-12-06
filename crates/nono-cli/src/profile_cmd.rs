@@ -1252,6 +1252,15 @@ pub(crate) fn cmd_show(args: ProfileShowArgs) -> Result<()> {
         );
     }
 
+    if profile.prompts == Some(crate::profile::PromptsMode::BackendOnly) {
+        println!();
+        println!(
+            "  {}  {}",
+            theme::fg("Prompts:", t.subtext).bold(),
+            theme::fg("backend-only (never reads the terminal)", t.text)
+        );
+    }
+
     // Session recording
     if let Some(recording) = profile
         .session_recording
@@ -1383,6 +1392,15 @@ fn profile_to_json(
     if let Some(v) = profile.security.wsl2_proxy_policy {
         security.insert("wsl2_proxy_policy".into(), serde_json::json!(v));
     }
+    if !profile.security.approval_backends.is_empty() {
+        security.insert(
+            "approval_backends".into(),
+            serde_json::json!(profile.security.approval_backends),
+        );
+    }
+    if let Some(defaults) = profile.security.approval_defaults.as_ref() {
+        security.insert("approval_defaults".into(), serde_json::json!(defaults));
+    }
     val["security"] = serde_json::Value::Object(security);
     if let Some(v) = profile.linux.af_unix_mediation {
         val["linux"] = serde_json::json!({ "af_unix_mediation": v });
@@ -1428,12 +1446,25 @@ fn profile_to_json(
         "network_profile": profile.network.resolved_network_profile(),
         "allow_domain": profile.network.allow_domain,
         "credentials": profile.network.resolved_credentials(),
+        "deny_domain": profile.network.deny_domain,
         "open_port": profile.network.open_port,
+        "open_port_range": profile.network.open_port_range,
         "listen_port": profile.network.listen_port,
+        "listen_port_range": profile.network.listen_port_range,
+        "connect_port": profile.network.connect_port,
         "no_proxy": profile.network.no_proxy,
         "upstream_proxy": profile.network.upstream_proxy,
         "upstream_bypass": profile.network.upstream_bypass,
     });
+    if !profile.network.approval_backends.is_empty() {
+        val["network"]["approval_backends"] = serde_json::json!(profile.network.approval_backends);
+    }
+    if let Some(defaults) = profile.network.approval_defaults.as_ref() {
+        val["network"]["approval_defaults"] = serde_json::json!(defaults);
+    }
+    if let Some(review_backend) = profile.diagnostics.review_backend.as_ref() {
+        val["diagnostics"] = serde_json::json!({ "review_backend": review_backend });
+    }
 
     // Workdir. Serde renders WorkdirAccess as lowercase via rename_all.
     val["workdir"] = serde_json::json!({
@@ -1451,6 +1482,9 @@ fn profile_to_json(
     }
     if let Some(show) = profile.show_approval_view {
         val["show_approval_view"] = serde_json::json!(show);
+    }
+    if let Some(prompts) = profile.prompts {
+        val["prompts"] = serde_json::json!(prompts);
     }
 
     // Env credentials

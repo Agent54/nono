@@ -60,6 +60,7 @@ mod profile;
 mod profile_cmd;
 mod profile_runtime;
 mod profile_save_runtime;
+mod prompt_mode;
 mod protected_paths;
 mod proxy_command;
 mod proxy_runtime;
@@ -148,6 +149,9 @@ fn main() {
     let mut cli = Cli::from_arg_matches(&matches).unwrap_or_else(|error| error.exit());
     init_tracing(&cli);
     init_theme(&cli);
+    if cli.no_tty_prompts {
+        prompt_mode::enable_backend_only();
+    }
     let command_blocking_warnings = collect_cli_warnings(&cli);
     print_deprecation_warnings(&command_blocking_warnings, cli.silent);
 
@@ -320,6 +324,7 @@ mod tests {
             rollback_exclude_globs: Vec::new(),
             session_recording: None,
             show_approval_view: true,
+            review_backend: None,
             network_profile: Some("developer".to_string()),
             allow_domain: vec![profile::AllowDomainEntry::Plain(
                 "docs.python.org".to_string(),
@@ -407,6 +412,7 @@ mod tests {
             rollback_exclude_globs: Vec::new(),
             session_recording: None,
             show_approval_view: true,
+            review_backend: None,
             network_profile: Some("developer".to_string()),
             allow_domain: vec![profile::AllowDomainEntry::Plain(
                 "docs.python.org".to_string(),

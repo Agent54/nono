@@ -1419,6 +1419,10 @@ pub fn print_update_notification(info: &crate::update_check::UpdateInfo, silent:
 pub fn prompt_cwd_sharing(cwd: &Path, access: &AccessMode) -> Result<bool> {
     let t = theme::current();
     let stdin = std::io::stdin();
+    if crate::prompt_mode::backend_only() {
+        crate::prompt_mode::note_skipped("share the working directory");
+        return Ok(false);
+    }
     if !stdin.is_terminal() {
         eprintln!(
             "  {}",

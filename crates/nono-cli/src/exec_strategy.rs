@@ -114,6 +114,9 @@ pub(crate) struct ProfileSaveOffer<'a> {
     pub(crate) sandbox_violations: &'a [nono::SandboxViolation],
     pub(crate) ignored_denial_paths: &'a [std::path::PathBuf],
     pub(crate) url_denials: &'a [UrlDenialRecord],
+    /// Send the review to this webhook instead of drawing it on the terminal.
+    pub(crate) review: Option<&'a crate::approval_runtime::ReviewWebhook>,
+    pub(crate) session_id: Option<&'a str>,
 }
 
 fn offer_profile_save_for_child(
@@ -306,6 +309,9 @@ pub struct ExecConfig<'a> {
     /// without their recommended built-in profile.
     pub startup_timeout: Option<StartupTimeoutConfig<'a>>,
     pub show_approval_view: bool,
+    /// Webhook that answers the post-exit denied-paths review instead of
+    /// the terminal screen.
+    pub denial_review: Option<&'a crate::approval_runtime::ReviewWebhook>,
     /// Seccomp-notify policy for this session. Controls which notify fds are
     /// installed in the child and how the supervisor handles their events.
     #[cfg(target_os = "linux")]
@@ -1028,6 +1034,10 @@ pub fn execute_supervised<F: FnMut(i32) -> bool>(
         // SAFETY: legacy path's threading context was checked above.
         unsafe { fork() }
     };
+    // Tags this session's Seatbelt denials in the unified log so the
+    // diagnostics collector can attribute denials from any descendant.
+    #[cfg(target_os = "macos")]
+    let seatbelt_denial_tag = format!("nono-{}", uuid::Uuid::now_v7().simple());
     #[cfg(not(target_os = "linux"))]
     // SAFETY: legacy path's threading context was checked above.
     let fork_result = unsafe { fork() };
@@ -1046,6 +1056,8 @@ pub fn execute_supervised<F: FnMut(i32) -> bool>(
             #[cfg(target_os = "macos")]
             if supervisor.is_some() {
                 child_caps.set_seatbelt_debug_deny(true);
+                // A malformed tag only costs attribution, never enforcement.
+                let _ = child_caps.set_seatbelt_denial_tag(&seatbelt_denial_tag);
             }
 
             // Grant the child's sandbox permission to connect to the supervisor
@@ -1614,6 +1626,7 @@ pub fn execute_supervised<F: FnMut(i32) -> bool>(
                     config
                         .tool_sandbox_runtime
                         .map(crate::tool_sandbox::PreparedToolSandboxRuntime::mediated_pids),
+                    Some(seatbelt_denial_tag.clone()),
                 )
             } else {
                 None
@@ -1806,8 +1819,14 @@ pub fn execute_supervised<F: FnMut(i32) -> bool>(
 
             #[cfg(target_os = "macos")]
             let collected_violations = if supervisor.is_some() {
-                let include_historical_sandbox_log =
-                    exit_code != 0 || !denials.is_empty() || error_observation.has_findings();
+                // Without a terminal there is no screen output to analyze, so
+                // the log is the only denial source for JSON or backend review.
+                let include_historical_sandbox_log = exit_code != 0
+                    || !denials.is_empty()
+                    || error_observation.has_findings()
+                    || config.diagnostics_json
+                    || config.denial_review.is_some()
+                    || crate::prompt_mode::backend_only();
                 match sandbox_log_collector {
                     Some(collector) if include_historical_sandbox_log => collector.finish(),
                     Some(collector) => collector.finish_realtime_only(),
@@ -1899,6 +1918,7 @@ pub fn execute_supervised<F: FnMut(i32) -> bool>(
                     .with_ipc_denials(&ipc_denials)
                     .with_sandbox_violations(&sandbox_violations)
                     .with_mediated_violations(&mediated_violations)
+                    .with_all_mediated_violations(config.diagnostic_verbosity > 0)
                     .with_protected_paths(config.protected_paths)
                     .with_error_observation(error_observation)
                     .with_current_dir(config.current_dir)
@@ -1936,8 +1956,11 @@ pub fn execute_supervised<F: FnMut(i32) -> bool>(
                 let diagnostic_report = base_formatter.build_session_report(exit_code);
 
                 if config.diagnostics_json
-                    && let Err(e) =
-                        emit_merged_diagnostics_json(&diagnostic_report, config.proxy_diagnostics)
+                    && let Err(e) = emit_merged_diagnostics_json(
+                        &diagnostic_report,
+                        config.proxy_diagnostics,
+                        &mediated_violations,
+                    )
                 {
                     warn!("Failed to emit diagnostics JSON: {e}");
                 }
@@ -1971,6 +1994,8 @@ pub fn execute_supervised<F: FnMut(i32) -> bool>(
                     sandbox_violations: &visible_sandbox_violations,
                     ignored_denial_paths: config.ignored_denial_paths,
                     url_denials: &url_denials,
+                    review: config.denial_review,
+                    session_id: pty_session_id.or_else(|| supervisor.map(|s| s.session_id)),
                 };
                 // An optional profile-save failure never changes the child status.
                 preserve_child_exit_after_profile_save(
@@ -2116,6 +2141,7 @@ fn login_keychain_db_path() -> Option<PathBuf> {
 fn emit_merged_diagnostics_json(
     report: &SessionDiagnosticReport,
     proxy_diagnostics: Option<&[nono_proxy::ProxyDiagnostic]>,
+    mediated_violations: &[crate::diagnostic::MediatedViolation],
 ) -> Result<()> {
     let proxy_json = proxy_diagnostics
         .filter(|d| !d.is_empty())
@@ -2128,10 +2154,78 @@ fn emit_merged_diagnostics_json(
         Some(Err(e)) => return Err(e),
         None => None,
     };
+    let session_json = annotate_session_json(&report.to_json()?, report, mediated_violations)?;
     let pretty =
-        SessionDiagnosticReport::merge_with_proxy_json(&report.to_json()?, proxy_json.as_deref())?;
+        SessionDiagnosticReport::merge_with_proxy_json(&session_json, proxy_json.as_deref())?;
     print_terminal_safe_stderr(&pretty);
     Ok(())
+}
+
+/// Add `op` and `source` to each session denial and list every denial raised
+/// inside a mediated command's own sandbox as `mediated_violations`.
+///
+/// `source` is `sandbox_log` when the OS sandbox log reported the denial
+/// (its `op` is the Seatbelt operation) and `supervisor` otherwise.
+fn annotate_session_json(
+    session_json: &str,
+    report: &SessionDiagnosticReport,
+    mediated_violations: &[crate::diagnostic::MediatedViolation],
+) -> Result<String> {
+    let mut value: serde_json::Value = serde_json::from_str(session_json)
+        .map_err(|e| NonoError::ConfigParse(format!("parse session diagnostic JSON: {e}")))?;
+    if let Some(denials) = value.get_mut("denials").and_then(|d| d.as_array_mut()) {
+        for denial in denials {
+            let Some(path) = denial
+                .get("path")
+                .and_then(|p| p.as_str())
+                .map(str::to_string)
+            else {
+                continue;
+            };
+            let logged = report
+                .violations
+                .iter()
+                .find(|violation| violation.target.as_deref() == Some(path.as_str()));
+            if let Some(object) = denial.as_object_mut() {
+                object.insert(
+                    "op".to_string(),
+                    logged.map_or(serde_json::Value::Null, |v| {
+                        serde_json::Value::String(v.operation.clone())
+                    }),
+                );
+                object.insert(
+                    "source".to_string(),
+                    serde_json::Value::String(
+                        if logged.is_some() {
+                            "sandbox_log"
+                        } else {
+                            "supervisor"
+                        }
+                        .to_string(),
+                    ),
+                );
+            }
+        }
+    }
+    if let Some(object) = value.as_object_mut() {
+        object.insert(
+            "mediated_violations".to_string(),
+            serde_json::Value::Array(
+                mediated_violations
+                    .iter()
+                    .map(|m| {
+                        serde_json::json!({
+                            "command": m.command,
+                            "op": m.violation.operation,
+                            "path": m.violation.target,
+                        })
+                    })
+                    .collect(),
+            ),
+        );
+    }
+    serde_json::to_string(&value)
+        .map_err(|e| NonoError::ConfigParse(format!("session diagnostic JSON error: {e}")))
 }
 
 fn should_print_diagnostic_footer(

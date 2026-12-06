@@ -240,6 +240,9 @@ const ENV_NO_SAVE_PROMPT: &str = "NONO_NO_SAVE_PROMPT";
 const USER_PREFERENCES_SEATBELT_RULE: &str = "(allow user-preference-read)";
 
 pub(crate) fn terminal_prompts_available() -> bool {
+    if crate::prompt_mode::backend_only() {
+        return false;
+    }
     if matches!(
         std::env::var(ENV_NO_SAVE_PROMPT).ok().as_deref(),
         Some("1" | "true" | "yes")
@@ -258,7 +261,16 @@ pub(crate) fn terminal_prompts_available() -> bool {
 }
 
 pub(crate) fn offer_save_run_profile(offer: &ProfileSaveOffer<'_>) -> Result<()> {
+    if let Some(webhook) = offer.review {
+        return review_via_webhook(webhook, offer);
+    }
     if !terminal_prompts_available() {
+        if crate::prompt_mode::backend_only() && build_review_patch(offer)?.is_some() {
+            prompt_println(
+                "[nono] Denied paths were not reviewed: prompts are backend-only and no \
+                 approval backend can take the review (set diagnostics.review_backend).",
+            );
+        }
         return Ok(());
     }
 
@@ -330,6 +342,384 @@ fn offer_url_only_save(
         }
         None => offer_save_text_prompt(&url_patch, &cmd_name, command, compared_profile),
     }
+}
+
+// ─── Denied-paths review through an approval backend ─────────────────────
+
+/// `capability_type` of the review request sent to a webhook.
+const REVIEW_CAPABILITY_TYPE: &str = "denied_paths_review";
+
+#[derive(serde::Serialize)]
+struct ReviewEnvelope<'a> {
+    backend: &'a str,
+    request: ReviewRequest<'a>,
+}
+
+#[derive(serde::Serialize)]
+struct ReviewRequest<'a> {
+    capability_type: &'static str,
+    request_id: String,
+    session_id: &'a str,
+    /// Program name only; arguments can carry secrets.
+    command: &'a str,
+    /// Profile the grants will be written to when the reviewer names none.
+    profile: Option<String>,
+    items: Vec<ReviewItem>,
+    choices: [&'static str; 3],
+}
+
+#[derive(serde::Serialize)]
+struct ReviewItem {
+    id: String,
+    kind: &'static str,
+    /// Path, raw rule or origin, as it would be saved.
+    path: String,
+    /// `read`, `write` or `read_write` for path items.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    access: Option<&'static str>,
+    /// Profile field the grant goes to.
+    suggested_grant: &'static str,
+    /// Granting weakens built-in protection (`bypass_protection` or a raw
+    /// Seatbelt rule) and needs `confirm_policy_overrides`.
+    policy_override: bool,
+    suppressible: bool,
+}
+
+#[derive(serde::Deserialize)]
+struct ReviewResponse {
+    #[serde(default)]
+    decisions: Vec<ReviewDecision>,
+    /// One answer for every item, for backends that only answer yes/no.
+    #[serde(default)]
+    decision: Option<String>,
+    #[serde(default)]
+    profile_name: Option<String>,
+    #[serde(default)]
+    confirm_policy_overrides: bool,
+}
+
+#[derive(serde::Deserialize)]
+struct ReviewDecision {
+    #[serde(default)]
+    id: Option<String>,
+    #[serde(default)]
+    path: Option<String>,
+    decision: String,
+    /// Replaces the suggested grant for a path item: `allow`, `read` or
+    /// `write` (the file variants follow the item).
+    #[serde(default)]
+    grant: Option<String>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ReviewChoice {
+    Grant,
+    Deny,
+    Suppress,
+}
+
+fn parse_review_choice(value: &str) -> Option<ReviewChoice> {
+    match value.trim().to_ascii_lowercase().as_str() {
+        "grant" | "granted" | "allow" | "allowed" | "approve" | "approved" | "yes"
+        | "allow_session" | "grant_session" | "allow_always" => Some(ReviewChoice::Grant),
+        "deny" | "denied" | "skip" | "no" | "reject" | "rejected" | "deny_session"
+        | "deny_always" | "timeout" => Some(ReviewChoice::Deny),
+        "suppress" => Some(ReviewChoice::Suppress),
+        _ => None,
+    }
+}
+
+fn section_wire(section: ProfileSection) -> (&'static str, Option<&'static str>) {
+    match section {
+        ProfileSection::Allow => ("allow", Some("read_write")),
+        ProfileSection::Read => ("read", Some("read")),
+        ProfileSection::Write => ("write", Some("write")),
+        ProfileSection::AllowFile => ("allow_file", Some("read_write")),
+        ProfileSection::ReadFile => ("read_file", Some("read")),
+        ProfileSection::WriteFile => ("write_file", Some("write")),
+        ProfileSection::UnsafeSeatbelt => ("unsafe_macos_seatbelt_rules", None),
+    }
+}
+
+/// Map a reviewer's `grant` override onto the section of the same kind
+/// (directory or file) as `current`. Seatbelt rules cannot be changed.
+fn override_section(current: ProfileSection, grant: &str) -> Option<ProfileSection> {
+    let is_file = matches!(
+        current,
+        ProfileSection::AllowFile | ProfileSection::ReadFile | ProfileSection::WriteFile
+    );
+    let section = match (grant.trim().to_ascii_lowercase().as_str(), is_file) {
+        ("allow" | "read_write" | "allow_file", false) => ProfileSection::Allow,
+        ("read" | "read_file", false) => ProfileSection::Read,
+        ("write" | "write_file", false) => ProfileSection::Write,
+        ("allow" | "read_write" | "allow_file", true) => ProfileSection::AllowFile,
+        ("read" | "read_file", true) => ProfileSection::ReadFile,
+        ("write" | "write_file", true) => ProfileSection::WriteFile,
+        _ => return None,
+    };
+    (current != ProfileSection::UnsafeSeatbelt).then_some(section)
+}
+
+fn review_items(items: &[DenialItem]) -> Vec<ReviewItem> {
+    items
+        .iter()
+        .enumerate()
+        .map(|(index, item)| match item {
+            DenialItem::Fs {
+                path,
+                section,
+                is_bypass,
+                ..
+            } => {
+                let (suggested_grant, access) = section_wire(*section);
+                let seatbelt = *section == ProfileSection::UnsafeSeatbelt;
+                ReviewItem {
+                    id: index.to_string(),
+                    kind: if seatbelt { "seatbelt_rule" } else { "path" },
+                    path: path.clone(),
+                    access,
+                    suggested_grant,
+                    policy_override: *is_bypass || seatbelt,
+                    suppressible: !seatbelt,
+                }
+            }
+            DenialItem::Url { origin, kind, .. } => ReviewItem {
+                id: index.to_string(),
+                kind: match kind {
+                    UrlItemKind::Origin => "url_origin",
+                    UrlItemKind::Localhost => "url_localhost",
+                },
+                path: match kind {
+                    UrlItemKind::Origin => origin.clone(),
+                    UrlItemKind::Localhost => "localhost".to_string(),
+                },
+                access: None,
+                suggested_grant: match kind {
+                    UrlItemKind::Origin => "open_urls.allow_origins",
+                    UrlItemKind::Localhost => "open_urls.allow_localhost",
+                },
+                policy_override: false,
+                suppressible: false,
+            },
+        })
+        .collect()
+}
+
+/// Apply a review response to `items`. Items the response does not mention
+/// are denied. A policy override is granted only with
+/// `confirm_policy_overrides`. Returns warnings for the user.
+fn apply_review_response(items: &mut [DenialItem], response: &ReviewResponse) -> Vec<String> {
+    let mut warnings = Vec::new();
+    let mut choices: Vec<(ReviewChoice, Option<ProfileSection>)> =
+        vec![(ReviewChoice::Deny, None); items.len()];
+
+    if let Some(all) = response.decision.as_deref() {
+        match parse_review_choice(all) {
+            Some(choice) => choices.iter_mut().for_each(|slot| slot.0 = choice),
+            None => warnings.push(format!("unknown review decision '{all}'; denying all")),
+        }
+    }
+
+    for decision in &response.decisions {
+        let index = decision
+            .id
+            .as_deref()
+            .and_then(|id| id.parse::<usize>().ok())
+            .filter(|index| *index < items.len())
+            .or_else(|| {
+                let path = decision.path.as_deref()?;
+                items.iter().position(|item| match item {
+                    DenialItem::Fs { path: p, .. } => p == path,
+                    DenialItem::Url { origin, kind, .. } => match kind {
+                        UrlItemKind::Origin => origin == path,
+                        UrlItemKind::Localhost => path == "localhost",
+                    },
+                })
+            });
+        let Some(index) = index else {
+            warnings.push("review decision names no listed item; ignored".to_string());
+            continue;
+        };
+        let Some(choice) = parse_review_choice(&decision.decision) else {
+            warnings.push(format!(
+                "unknown review decision '{}' for item {index}; denied",
+                decision.decision
+            ));
+            choices[index] = (ReviewChoice::Deny, None);
+            continue;
+        };
+        let section = match (&items[index], decision.grant.as_deref()) {
+            (DenialItem::Fs { section, .. }, Some(grant)) => {
+                let replacement = override_section(*section, grant);
+                if replacement.is_none() {
+                    warnings.push(format!(
+                        "grant '{grant}' does not apply to item {index}; using the suggestion"
+                    ));
+                }
+                replacement
+            }
+            _ => None,
+        };
+        choices[index] = (choice, section);
+    }
+
+    for (item, (choice, replacement)) in items.iter_mut().zip(choices) {
+        match item {
+            DenialItem::Fs {
+                path,
+                section,
+                is_bypass,
+                action,
+            } => {
+                let seatbelt = *section == ProfileSection::UnsafeSeatbelt;
+                *action = match choice {
+                    ReviewChoice::Grant
+                        if (*is_bypass || seatbelt) && !response.confirm_policy_overrides =>
+                    {
+                        warnings.push(format!(
+                            "{path}: granting overrides a built-in protection and needs \
+                             confirm_policy_overrides; not saved"
+                        ));
+                        ItemAction::Skip
+                    }
+                    ReviewChoice::Grant => ItemAction::Grant,
+                    ReviewChoice::Suppress if !seatbelt => ItemAction::Suppress,
+                    ReviewChoice::Suppress | ReviewChoice::Deny => ItemAction::Skip,
+                };
+                if let Some(replacement) = replacement {
+                    *section = replacement;
+                }
+            }
+            DenialItem::Url { action, .. } => {
+                *action = if choice == ReviewChoice::Grant {
+                    UrlItemAction::Grant
+                } else {
+                    UrlItemAction::Skip
+                };
+            }
+        }
+    }
+    warnings
+}
+
+/// The patch the review covers: filesystem suggestions plus URL grants, or
+/// URL grants alone.
+fn build_review_patch(offer: &ProfileSaveOffer<'_>) -> Result<Option<profile::Profile>> {
+    let fs_patch = build_run_profile_patch(
+        offer.policy_explanations,
+        offer.error_observation,
+        offer.caps,
+        offer.sandbox_violations,
+        offer.ignored_denial_paths,
+    )?;
+    let url_patch = build_url_patch(offer.url_denials);
+    Ok(match (fs_patch, url_patch) {
+        (Some(mut patch), Some(urls)) => {
+            merge_profile_patch(&mut patch, &urls);
+            Some(patch)
+        }
+        (patch, urls) => patch.or(urls),
+    })
+}
+
+/// Send the denied-paths review to `webhook` and save what it grants, the
+/// same way the terminal screen does. Nothing is read from the terminal.
+fn review_via_webhook(
+    webhook: &crate::approval_runtime::ReviewWebhook,
+    offer: &ProfileSaveOffer<'_>,
+) -> Result<()> {
+    let Some(patch) = build_review_patch(offer)? else {
+        return Ok(());
+    };
+    let mut items = extract_denial_items(&patch);
+    if items.is_empty() {
+        return Ok(());
+    }
+    let Some(cmd_name) = offer_command_name(offer.command) else {
+        return Ok(());
+    };
+    let existing_profile = offer
+        .compared_profile
+        .filter(|name| profile::is_valid_profile_name(name) && profile::is_user_override(name));
+    let default_profile = existing_profile
+        .map(str::to_string)
+        .or_else(|| suggested_run_profile_name(offer.compared_profile, &cmd_name));
+
+    let body = serde_json::to_vec(&ReviewEnvelope {
+        backend: webhook.name(),
+        request: ReviewRequest {
+            capability_type: REVIEW_CAPABILITY_TYPE,
+            request_id: uuid::Uuid::now_v7().to_string(),
+            session_id: offer.session_id.unwrap_or(""),
+            command: &cmd_name,
+            profile: default_profile.clone(),
+            items: review_items(&items),
+            choices: ["grant", "deny", "suppress"],
+        },
+    })
+    .map_err(|e| NonoError::LearnError(format!("failed to encode denied-paths review: {e}")))?;
+
+    prompt_println(&format!(
+        "[nono] Sent {} denied item{} to approval backend '{}' for review (waiting up to {}s)...",
+        items.len(),
+        if items.len() == 1 { "" } else { "s" },
+        webhook.name(),
+        webhook.timeout().as_secs()
+    ));
+    let reply = webhook.post(&body)?;
+    let response: ReviewResponse = serde_json::from_str(&reply).map_err(|e| {
+        NonoError::LearnError(format!(
+            "review webhook '{}' returned invalid JSON: {e}",
+            webhook.name()
+        ))
+    })?;
+    for warning in apply_review_response(&mut items, &response) {
+        prompt_println(&format!("[nono] Review: {warning}"));
+    }
+
+    let Some(combined_patch) = build_combined_patch_from_items(&items) else {
+        prompt_println("[nono] Review: nothing granted or suppressed; no profile changes.");
+        return Ok(());
+    };
+
+    let profile_name = match existing_profile {
+        Some(existing) => existing.to_string(),
+        None => match response.profile_name.as_deref().map(str::trim) {
+            Some(name)
+                if profile::is_valid_profile_name(name) && !would_shadow_existing_profile(name) =>
+            {
+                name.to_string()
+            }
+            Some(name) => {
+                prompt_println(&format!(
+                    "[nono] Review: profile name '{name}' is invalid or shadows a built-in; not saved."
+                ));
+                return Ok(());
+            }
+            None => match default_profile {
+                Some(name) => name,
+                None => {
+                    prompt_println(
+                        "[nono] Review: no profile name to save to; reply with profile_name.",
+                    );
+                    return Ok(());
+                }
+            },
+        },
+    };
+
+    let prepared = prepare_profile_save_from_patch(
+        &combined_patch,
+        &cmd_name,
+        &profile_name,
+        offer.compared_profile,
+    )?;
+    write_profile(&prepared)?;
+    print_profile_save(&prepared, offer.command);
+    if !combined_patch.filesystem.suppress_save_prompt.is_empty() {
+        print_suppression_save_note(&combined_patch);
+    }
+    Ok(())
 }
 
 fn offer_save_with_patch(
@@ -987,6 +1377,11 @@ fn prompt_println(message: &str) {
 }
 
 fn open_tty_prompt_device() -> Result<std::fs::File> {
+    if crate::prompt_mode::backend_only() {
+        return Err(NonoError::LearnError(
+            "terminal prompts are disabled (prompts are backend-only)".to_string(),
+        ));
+    }
     std::fs::OpenOptions::new()
         .read(true)
         .write(true)
@@ -1782,7 +2177,7 @@ fn build_run_profile_patch(
 
     let mut allow = BTreeSet::new();
     let mut read = BTreeSet::new();
-    let mut write = BTreeSet::new();
+    let write = BTreeSet::new();
     let mut allow_file = BTreeSet::new();
     let mut read_file = BTreeSet::new();
     let mut write_file = BTreeSet::new();
@@ -1802,10 +2197,11 @@ fn build_run_profile_patch(
                 (AccessMode::Read, false) => {
                     read.insert(shortened);
                 }
-                (AccessMode::Write, false) => {
-                    write.insert(shortened);
-                }
-                (AccessMode::ReadWrite, false) => {
+                // Programs that create or write in a directory read it back
+                // (caches, SQLite journals), so a write-only directory grant
+                // just moves the failure. Suggest read+write; the reviewer
+                // can still narrow it.
+                (AccessMode::Write | AccessMode::ReadWrite, false) => {
                     allow.insert(shortened);
                 }
                 (AccessMode::Read, true) => {
@@ -2058,6 +2454,133 @@ mod tests {
     use super::*;
     use crate::test_env::{ENV_LOCK, EnvVarGuard};
     use tempfile::TempDir;
+
+    fn review_fixture() -> Vec<DenialItem> {
+        vec![
+            DenialItem::Fs {
+                path: "~/.t3/caches".to_string(),
+                section: ProfileSection::Write,
+                is_bypass: false,
+                action: ItemAction::Grant,
+            },
+            DenialItem::Fs {
+                path: "~/.ssh/config".to_string(),
+                section: ProfileSection::ReadFile,
+                is_bypass: true,
+                action: ItemAction::Grant,
+            },
+            DenialItem::Fs {
+                path: USER_PREFERENCES_SEATBELT_RULE.to_string(),
+                section: ProfileSection::UnsafeSeatbelt,
+                is_bypass: false,
+                action: ItemAction::Grant,
+            },
+            DenialItem::Url {
+                origin: "https://example.com".to_string(),
+                kind: UrlItemKind::Origin,
+                action: UrlItemAction::Grant,
+            },
+        ]
+    }
+
+    fn review_response(json: &str) -> ReviewResponse {
+        serde_json::from_str(json).expect("review response")
+    }
+
+    #[test]
+    fn review_items_describe_each_suggestion() {
+        let items = review_items(&review_fixture());
+        let json = serde_json::to_value(&items).expect("serialize");
+        assert_eq!(json[0]["path"], "~/.t3/caches");
+        assert_eq!(json[0]["access"], "write");
+        assert_eq!(json[0]["suggested_grant"], "write");
+        assert_eq!(json[1]["policy_override"], true);
+        assert_eq!(json[2]["kind"], "seatbelt_rule");
+        assert_eq!(json[2]["suppressible"], false);
+        assert_eq!(json[3]["kind"], "url_origin");
+    }
+
+    #[test]
+    fn review_defaults_unmentioned_items_to_deny() {
+        let mut items = review_fixture();
+        let warnings = apply_review_response(
+            &mut items,
+            &review_response(r#"{"decisions":[{"id":"0","decision":"grant","grant":"allow"}]}"#),
+        );
+        assert!(warnings.is_empty(), "{warnings:?}");
+        let patch = build_combined_patch_from_items(&items).expect("patch");
+        assert_eq!(patch.filesystem.allow, vec!["~/.t3/caches".to_string()]);
+        assert!(patch.filesystem.write.is_empty());
+        assert!(patch.filesystem.read_file.is_empty());
+        assert!(patch.unsafe_macos_seatbelt_rules.is_empty());
+        assert!(patch.open_urls.is_none());
+    }
+
+    #[test]
+    fn review_requires_confirmation_for_policy_overrides() {
+        let mut items = review_fixture();
+        let warnings =
+            apply_review_response(&mut items, &review_response(r#"{"decision":"granted"}"#));
+        assert_eq!(warnings.len(), 2, "{warnings:?}");
+        let patch = build_combined_patch_from_items(&items).expect("patch");
+        assert_eq!(patch.filesystem.write, vec!["~/.t3/caches".to_string()]);
+        assert!(patch.filesystem.bypass_protection.is_empty());
+        assert!(patch.unsafe_macos_seatbelt_rules.is_empty());
+        assert!(patch.open_urls.is_some());
+
+        let mut items = review_fixture();
+        apply_review_response(
+            &mut items,
+            &review_response(r#"{"decision":"grant","confirm_policy_overrides":true}"#),
+        );
+        let patch = build_combined_patch_from_items(&items).expect("patch");
+        assert_eq!(
+            patch.filesystem.bypass_protection,
+            vec!["~/.ssh/config".to_string()]
+        );
+        assert_eq!(patch.unsafe_macos_seatbelt_rules.len(), 1);
+    }
+
+    #[test]
+    fn review_suppress_and_unknown_answers() {
+        let mut items = review_fixture();
+        let warnings = apply_review_response(
+            &mut items,
+            &review_response(
+                r#"{"decisions":[
+                    {"path":"~/.t3/caches","decision":"suppress"},
+                    {"id":"2","decision":"suppress"},
+                    {"id":"3","decision":"maybe"},
+                    {"id":"99","decision":"grant"}
+                ]}"#,
+            ),
+        );
+        assert_eq!(warnings.len(), 2, "{warnings:?}");
+        let patch = build_combined_patch_from_items(&items).expect("patch");
+        assert_eq!(
+            patch.filesystem.suppress_save_prompt,
+            vec!["~/.t3/caches".to_string()]
+        );
+        assert!(patch.unsafe_macos_seatbelt_rules.is_empty());
+        assert!(patch.open_urls.is_none());
+    }
+
+    #[test]
+    fn review_grant_override_keeps_file_kind() {
+        assert_eq!(
+            override_section(ProfileSection::WriteFile, "allow"),
+            Some(ProfileSection::AllowFile)
+        );
+        assert_eq!(
+            override_section(ProfileSection::Write, "read"),
+            Some(ProfileSection::Read)
+        );
+        assert_eq!(
+            override_section(ProfileSection::UnsafeSeatbelt, "allow"),
+            None
+        );
+        assert_eq!(override_section(ProfileSection::Write, "everything"), None);
+    }
 
     #[test]
     fn build_run_profile_patch_adds_bypass_protection_for_sensitive_file() {

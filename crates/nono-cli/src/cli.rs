@@ -104,6 +104,18 @@ pub struct Cli {
     )]
     pub log_file: Option<PathBuf>,
 
+    /// Never read answers from the terminal: questions go to the configured
+    /// approval backend, and anything without one is denied
+    #[arg(
+        long,
+        global = true,
+        env = "NONO_NO_TTY_PROMPTS",
+        action = clap::ArgAction::SetTrue,
+        value_parser = clap::builder::FalseyValueParser::new(),
+        help_heading = "OPTIONS"
+    )]
+    pub no_tty_prompts: bool,
+
     #[command(subcommand)]
     pub command: Commands,
 }

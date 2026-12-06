@@ -1003,6 +1003,11 @@ pub struct CapabilitySet {
     /// When set, the generated Seatbelt profile emits `(debug deny)` so
     /// sandboxd records denial events in the unified log.
     seatbelt_debug_deny: bool,
+    /// Marker attached to macOS Seatbelt deny rules via `(with message ...)`.
+    /// The kernel appends it to each denial it logs, so a caller can attribute
+    /// a logged denial to this sandbox even when the denying process has
+    /// already exited. Reporting only; never changes what is denied.
+    seatbelt_denial_tag: Option<String>,
     /// Resource ceilings (memory and max processes) for the sandboxed tree.
     /// Plumbed through here so they ride the serialization layer like other
     /// policy; enforced by the supervisor via cgroup v2 on Linux.
@@ -1463,6 +1468,30 @@ impl CapabilitySet {
         self.seatbelt_debug_deny = enabled;
     }
 
+    /// Tag every macOS Seatbelt denial with `tag` in the unified log.
+    ///
+    /// The tag is restricted to ASCII letters, digits, `-`, `_` and `.`
+    /// (1 to 64 characters) so it can be embedded in the profile verbatim.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`NonoError::SandboxInit`] when `tag` is empty, too long, or
+    /// contains any other character.
+    pub fn set_seatbelt_denial_tag(&mut self, tag: &str) -> Result<()> {
+        let valid = !tag.is_empty()
+            && tag.len() <= 64
+            && tag
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'));
+        if !valid {
+            return Err(NonoError::SandboxInit(format!(
+                "invalid Seatbelt denial tag {tag:?}: use 1-64 ASCII letters, digits, '-', '_' or '.'"
+            )));
+        }
+        self.seatbelt_denial_tag = Some(tag.to_string());
+        Ok(())
+    }
+
     /// Add to allowed commands list
     pub fn add_allowed_command(&mut self, cmd: impl Into<String>) {
         self.allowed_commands.push(cmd.into());
@@ -1737,6 +1766,12 @@ impl CapabilitySet {
     #[must_use]
     pub fn seatbelt_debug_deny(&self) -> bool {
         self.seatbelt_debug_deny
+    }
+
+    /// The marker attached to macOS Seatbelt denials, if any.
+    #[must_use]
+    pub fn seatbelt_denial_tag(&self) -> Option<&str> {
+        self.seatbelt_denial_tag.as_deref()
     }
 
     /// Get allowed commands

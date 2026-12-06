@@ -302,7 +302,10 @@ fn select_workspace<'a>(
     let selected = if let Some(selector) = selector {
         resolve_workspace(workspaces, selector)?
     } else {
-        if !io::stdin().is_terminal() || !io::stderr().is_terminal() {
+        if crate::prompt_mode::backend_only()
+            || !io::stdin().is_terminal()
+            || !io::stderr().is_terminal()
+        {
             return Err(action(
                 "--workspace is required without an interactive terminal",
             ));

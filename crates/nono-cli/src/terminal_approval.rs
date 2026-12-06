@@ -68,6 +68,11 @@ impl TerminalApproval {
         if Instant::now() >= deadline {
             return Ok(ApprovalDecision::Timeout);
         }
+        if crate::prompt_mode::backend_only() {
+            return Ok(ApprovalDecision::Denied {
+                reason: "terminal approval is disabled (prompts are backend-only)".to_string(),
+            });
+        }
         // Check the controlling terminal itself, in the same read/write mode
         // used to prompt, so we don't print a prompt we cannot safely answer.
         if !crate::terminal_prompt::consent_prompt_available() {

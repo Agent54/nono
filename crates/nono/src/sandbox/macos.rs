@@ -929,7 +929,72 @@ fn generate_profile(caps: &CapabilitySet) -> Result<String> {
         });
     }
 
-    Ok(profile)
+    match caps.seatbelt_denial_tag() {
+        Some(tag) => Ok(tag_deny_rules(&profile, tag)),
+        None => Ok(profile),
+    }
+}
+
+/// Append `(with message "<tag>")` to every line of `profile` that is one
+/// complete `(deny ...)` expression, so the kernel's denial log line carries
+/// the tag. The modifier only affects reporting. Lines that are not exactly
+/// one balanced expression (for example a multi-line raw rule) are left as
+/// they are; they simply go untagged.
+fn tag_deny_rules(profile: &str, tag: &str) -> String {
+    let mut out = String::with_capacity(profile.len());
+    for line in profile.split_inclusive('\n') {
+        let (body, newline) = match line.strip_suffix('\n') {
+            Some(body) => (body, "\n"),
+            None => (line, ""),
+        };
+        let trimmed = body.trim_end();
+        if trimmed.trim_start().starts_with("(deny ") && is_single_sexpr(trimmed.trim_start()) {
+            out.push_str(&trimmed[..trimmed.len() - 1]);
+            out.push_str(&format!(" (with message \"{tag}\"))"));
+            out.push_str(newline);
+        } else {
+            out.push_str(line);
+        }
+    }
+    out
+}
+
+/// True when `expr` is exactly one balanced parenthesised expression, with
+/// string literals (including `#"..."` regexes) skipped.
+fn is_single_sexpr(expr: &str) -> bool {
+    if !expr.starts_with('(') || !expr.ends_with(')') {
+        return false;
+    }
+    let mut depth: usize = 0;
+    let mut in_string = false;
+    let mut escaped = false;
+    for (index, ch) in expr.char_indices() {
+        if in_string {
+            match ch {
+                _ if escaped => escaped = false,
+                '\\' => escaped = true,
+                '"' => in_string = false,
+                _ => {}
+            }
+            continue;
+        }
+        match ch {
+            '"' => in_string = true,
+            ';' => return false,
+            '(' => depth += 1,
+            ')' => {
+                let Some(next) = depth.checked_sub(1) else {
+                    return false;
+                };
+                depth = next;
+                if depth == 0 && index + 1 != expr.len() {
+                    return false;
+                }
+            }
+            _ => {}
+        }
+    }
+    depth == 0 && !in_string
 }
 
 /// Apply Seatbelt sandbox with the given capabilities
@@ -985,6 +1050,50 @@ mod tests {
     use super::*;
     use crate::capability::{CapabilitySource, FsCapability};
     use std::path::PathBuf;
+
+    #[test]
+    fn denial_tag_marks_every_single_line_deny_rule() {
+        let mut caps = CapabilitySet::default().block_network();
+        caps.add_platform_rule("(deny file-write* (subpath \"/tmp/a (b)\"))")
+            .unwrap();
+        caps.set_seatbelt_denial_tag("nono-abc123").unwrap();
+        let profile = generate_profile(&caps).unwrap();
+
+        assert!(profile.contains("(deny default (with message \"nono-abc123\"))"));
+        assert!(profile.contains("(deny network* (with message \"nono-abc123\"))"));
+        assert!(profile.contains(
+            "(deny file-write* (subpath \"/tmp/a (b)\") (with message \"nono-abc123\"))"
+        ));
+        assert!(profile.contains("(allow process-fork)\n"));
+        for line in profile.lines().filter(|l| l.starts_with("(deny ")) {
+            assert!(line.ends_with("(with message \"nono-abc123\"))"), "{line}");
+        }
+    }
+
+    #[test]
+    fn denial_tag_leaves_profile_unchanged_when_unset() {
+        let profile = generate_profile(&CapabilitySet::default()).unwrap();
+        assert!(!profile.contains("with message"));
+    }
+
+    #[test]
+    fn denial_tag_rejects_characters_that_need_escaping() {
+        let mut caps = CapabilitySet::default();
+        for tag in ["", "a\"b", "a)b", "a b", &"x".repeat(65)] {
+            assert!(caps.set_seatbelt_denial_tag(tag).is_err(), "{tag:?}");
+        }
+        assert!(caps.seatbelt_denial_tag().is_none());
+    }
+
+    #[test]
+    fn single_sexpr_detection() {
+        assert!(is_single_sexpr("(deny default)"));
+        assert!(is_single_sexpr("(deny file-read* (regex #\"^/a\\\"(\"))"));
+        assert!(!is_single_sexpr("(deny a) (allow b)"));
+        assert!(!is_single_sexpr("(deny a ; c)"));
+        assert!(!is_single_sexpr("(deny a"));
+        assert!(!is_single_sexpr("(deny a))"));
+    }
 
     #[test]
     fn test_generate_profile_empty() {

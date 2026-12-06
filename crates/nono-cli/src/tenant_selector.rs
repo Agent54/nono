@@ -15,7 +15,10 @@ pub(crate) fn select(
     if record.organizations.len() == 1 {
         return Ok(Some(record.organizations[0].tenant_id.clone()));
     }
-    if !io::stdin().is_terminal() || !io::stdout().is_terminal() {
+    if crate::prompt_mode::backend_only()
+        || !io::stdin().is_terminal()
+        || !io::stdout().is_terminal()
+    {
         return Err(NonoError::ActionRequired("multiple tenants are available; pass --tenant <slug|id|personal> or save a default with `nono platform tenant use <tenant>`".into()));
     }
     let items = record

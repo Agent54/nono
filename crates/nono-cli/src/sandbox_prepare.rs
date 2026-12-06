@@ -564,6 +564,9 @@ pub(crate) struct PreparedSandbox {
     /// `session_recording` from the profile (NEP-0010).
     pub(crate) session_recording: Option<profile::SessionRecordingConfig>,
     pub(crate) show_approval_view: bool,
+    /// `diagnostics.review_backend`: which approval backend answers the
+    /// post-exit denied-paths review.
+    pub(crate) review_backend: Option<String>,
     pub(crate) network_profile: Option<String>,
     pub(crate) allow_domain: Vec<profile::AllowDomainEntry>,
     pub(crate) deny_domain: Vec<String>,
@@ -739,6 +742,7 @@ pub(crate) fn resolve_detached_cwd_prompt_response(
         workdir_access: profile_workdir_access,
         ..
     } = prepare_profile_for_preflight(args, &workdir)?;
+    apply_profile_prompt_mode(loaded_profile.as_ref());
 
     let prepared = if let Some(ref profile) = loaded_profile {
         CapabilitySet::from_profile(profile, &workdir, args)?
@@ -753,7 +757,7 @@ pub(crate) fn resolve_detached_cwd_prompt_response(
         return Ok(None);
     };
 
-    let confirmed = output::prompt_cwd_sharing(&request.cwd_canonical, &request.access)?;
+    let confirmed = ask_cwd_sharing(&request, loaded_profile.as_ref())?;
     Ok(Some(if confirmed {
         DetachedCwdPromptResponse::Allow
     } else {
@@ -1223,6 +1227,82 @@ pub(crate) fn print_allow_launch_services_warning(silent: bool) {
     eprintln!("  Prefer using it from a trusted directory, not inside an untrusted project.");
 }
 
+/// Switch the process to backend-only prompts when the profile asks for it.
+fn apply_profile_prompt_mode(profile: Option<&profile::Profile>) {
+    if profile.and_then(|p| p.prompts) == Some(profile::PromptsMode::BackendOnly) {
+        crate::prompt_mode::enable_backend_only();
+    }
+}
+
+/// Ask whether the working directory may be shared with the sandbox.
+///
+/// A configured approval backend answers when one is set as a default in
+/// `security`, `command_policies` or `network` (in that order) and it does not
+/// only lead to the terminal. Otherwise the terminal is asked, unless prompts
+/// are backend-only, in which case the answer is no.
+fn ask_cwd_sharing(
+    request: &PendingCwdAccessRequest,
+    profile: Option<&profile::Profile>,
+) -> Result<bool> {
+    if let Some(profile) = profile {
+        let no_backends = std::collections::BTreeMap::new();
+        let command_policies = profile.command_policies.as_ref();
+        let surfaces = [
+            (
+                &profile.security.approval_backends,
+                profile
+                    .security
+                    .approval_defaults
+                    .as_ref()
+                    .and_then(|d| d.backend.as_deref()),
+            ),
+            (
+                command_policies.map_or(&no_backends, |c| &c.approval_backends),
+                command_policies.and_then(|c| c.approval_defaults.backend.as_deref()),
+            ),
+            (
+                &profile.network.approval_backends,
+                profile
+                    .network
+                    .approval_defaults
+                    .as_ref()
+                    .and_then(|d| d.backend.as_deref()),
+            ),
+        ];
+        if let Some((backends, name)) =
+            crate::approval_runtime::resolve_general_backend(None, &surfaces)?
+            && (crate::prompt_mode::backend_only()
+                || !crate::approval_runtime::backend_reaches_terminal(backends, &name))
+        {
+            let registry =
+                crate::approval_runtime::build_approval_registry_from(backends, Some(name))?;
+            let (backend_name, backend) = registry.resolve(None)?;
+            let approval = nono::ApprovalRequest::Capability {
+                request_id: format!("cwd-{}", uuid::Uuid::now_v7()),
+                path: request.cwd_canonical.clone(),
+                access: request.access,
+                reason: Some("share the working directory with the sandbox".to_string()),
+                child_pid: 0,
+                session_id: String::new(),
+            };
+            return match backend.request_approval(&approval) {
+                Ok(decision) => Ok(decision.is_granted()),
+                Err(error) => {
+                    warn!(
+                        "approval backend '{backend_name}' failed for the working directory: {error}"
+                    );
+                    Ok(false)
+                }
+            };
+        }
+    }
+    if crate::prompt_mode::backend_only() {
+        crate::prompt_mode::note_skipped("share the working directory");
+        return Ok(false);
+    }
+    output::prompt_cwd_sharing(&request.cwd_canonical, &request.access)
+}
+
 fn missing_cwd_prompt_must_fail(
     silent: bool,
     detached_launch: bool,
@@ -1602,6 +1682,7 @@ pub(crate) fn prepare_sandbox(args: &SandboxArgs, silent: bool) -> Result<Prepar
                 rollback_exclude_globs,
                 session_recording: None,
                 show_approval_view: true,
+                review_backend: None,
                 network_profile: None,
                 allow_domain,
                 deny_domain: Vec::new(),
@@ -1705,6 +1786,7 @@ pub(crate) fn prepare_sandbox(args: &SandboxArgs, silent: bool) -> Result<Prepar
         set_vars: mut profile_set_vars,
         resolved_command_binaries: profile_resolved_command_binaries,
     } = prepared_profile;
+    apply_profile_prompt_mode(loaded_profile.as_ref());
 
     // Raw Seatbelt rules (`unsafe_macos_seatbelt_rules`) are as powerful as
     // an arbitrary `binary` override, so honour them only for user-authored
@@ -1916,7 +1998,7 @@ pub(crate) fn prepare_sandbox(args: &SandboxArgs, silent: bool) -> Result<Prepar
         } else if missing_cwd_prompt_must_fail(silent, detached_launch, detached_prompt_response) {
             return Err(NonoError::CwdPromptRequired);
         } else {
-            let confirmed = output::prompt_cwd_sharing(&request.cwd_canonical, &request.access)?;
+            let confirmed = ask_cwd_sharing(&request, loaded_profile.as_ref())?;
             if confirmed {
                 let cap = FsCapability::new_dir(&workdir, request.access)?;
                 caps.add_fs(cap);
@@ -2040,6 +2122,9 @@ pub(crate) fn prepare_sandbox(args: &SandboxArgs, silent: bool) -> Result<Prepar
                 .as_ref()
                 .and_then(|profile| profile.show_approval_view)
                 .unwrap_or(true),
+            review_backend: loaded_profile
+                .as_ref()
+                .and_then(|profile| profile.diagnostics.review_backend.clone()),
             network_profile: profile_network_profile,
             allow_domain: profile_allow_domain,
             deny_domain: profile_deny_domain,
@@ -3121,6 +3206,7 @@ mod tests {
             rollback_exclude_globs: Vec::new(),
             session_recording: None,
             show_approval_view: true,
+            review_backend: None,
             network_profile: None,
             allow_domain: Vec::new(),
             deny_domain: Vec::new(),

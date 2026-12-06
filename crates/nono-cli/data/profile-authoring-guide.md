@@ -968,6 +968,19 @@ Controls supervisor-delegated URL opening (e.g., OAuth2 login flows).
 
 To replace inherited URL-opening permissions, provide `open_urls` with an explicit empty object: `"open_urls": { "allow_origins": [], "allow_localhost": false }`. Omitting `open_urls` inherits the base profile's configuration.
 
+### prompts and diagnostics.review_backend
+
+`"prompts": "backend-only"` (or `nono --no-tty-prompts`) stops nono from reading the terminal. The working-directory share question, the post-exit denied-paths review, and every approval go to an approval backend; anything without one is denied. Once a profile in the `extends` chain sets it, it stays on.
+
+`diagnostics.review_backend` names the approval backend (from `security`, `command_policies` or `network` `approval_backends`) that answers the denied-paths review. Without it, the first of those sections whose `approval_defaults` names a backend is used. The review is a `denied_paths_review` request; see the approval webhook protocol.
+
+```json
+{
+  "prompts": "backend-only",
+  "diagnostics": { "review_backend": "dialog" }
+}
+```
+
 ## 4. Common Patterns
 
 ### Developer profile (extending default)

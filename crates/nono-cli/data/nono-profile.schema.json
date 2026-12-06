@@ -93,6 +93,11 @@
       "type": ["boolean", "null"],
       "description": "Show the pending remote approval view in PTY sessions. Set to false to keep the agent terminal visible. Omit or set to null to inherit. Defaults to true when no profile sets it."
     },
+    "prompts": {
+      "type": ["string", "null"],
+      "enum": ["terminal", "backend-only", null],
+      "description": "Where nono asks its questions. `backend-only` never reads the terminal: the working-directory share question, the denied-paths review and approvals go to an approval backend, and anything without one is denied. Sticky through extends. Same as --no-tty-prompts."
+    },
     "open_urls": {
       "oneOf": [
         { "$ref": "#/$defs/OpenUrlConfig" },
@@ -2497,6 +2502,10 @@
         "network_denial_audit": {
           "$ref": "#/$defs/NetworkDenialAuditConfig",
           "description": "Budget for recording denied network syscalls individually (Linux seccomp mediation). Does not change enforcement."
+        },
+        "review_backend": {
+          "type": ["string", "null"],
+          "description": "Approval backend that answers the post-exit denied-paths review instead of the terminal screen. Looked up in security, command_policies and network approval_backends. When unset, the first of those sections whose approval_defaults names a backend is used. Must resolve to an unsigned webhook (or an `any` chain containing one)."
         }
       }
     },

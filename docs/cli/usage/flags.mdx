@@ -18,6 +18,14 @@ nono -s run --allow-cwd -- my-agent
 nono --silent why --path ~/.ssh/id_rsa --op read
 ```
 
+### `--no-tty-prompts`
+
+Never read answers from the terminal. The working-directory share question, the post-exit denied-paths review, rollback restore, and approvals go to the configured approval backend; anything without one is denied. Also set by `NONO_NO_TTY_PROMPTS=true` or `"prompts": "backend-only"` in a profile.
+
+```bash
+nono --no-tty-prompts run --profile my-agent -- my-agent
+```
+
 ### `--theme`
 
 Select the CLI color theme for banners, summaries, warnings, and other styled output.

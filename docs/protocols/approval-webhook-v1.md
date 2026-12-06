@@ -305,6 +305,69 @@ cache, so a cached grant never overrides a deny.
 These session response spellings apply to the unsigned response contract;
 the signed `state: "granted"` contract below grants only the current attempt.
 
+### Denied-paths review
+
+After the command exits, the paths the sandbox denied can be reviewed and
+saved to a user profile. When a webhook can take the review, nono sends it
+there instead of drawing the terminal screen. The backend is
+`diagnostics.review_backend` (looked up in `security`, `command_policies`, then
+`network` `approval_backends`), or else the first of those sections whose
+`approval_defaults` names a backend. It must be an unsigned webhook, or an
+`any` chain that contains one; a terminal backend keeps the terminal screen,
+and an `all` chain cannot take the review. `timeout_secs` defaults to 300.
+
+```json
+{
+  "backend": "dialog",
+  "request": {
+    "capability_type": "denied_paths_review",
+    "request_id": "01a2…",
+    "session_id": "a8eaf175…",
+    "command": "node",
+    "profile": "t3",
+    "items": [
+      { "id": "0", "kind": "path", "path": "~/.t3/caches", "access": "read_write",
+        "suggested_grant": "allow", "policy_override": false, "suppressible": true },
+      { "id": "1", "kind": "seatbelt_rule", "path": "(allow user-preference-read)",
+        "suggested_grant": "unsafe_macos_seatbelt_rules", "policy_override": true, "suppressible": false }
+    ],
+    "choices": ["grant", "deny", "suppress"]
+  }
+}
+```
+
+`kind` is `path`, `seatbelt_rule`, `url_origin` or `url_localhost`.
+`suggested_grant` is the profile field the grant goes to (`allow`, `read`,
+`write`, their `_file` forms, `unsafe_macos_seatbelt_rules`,
+`open_urls.allow_origins`, `open_urls.allow_localhost`). `profile` is where the
+grants are saved unless the response names another one; only the program name
+is sent, never its arguments.
+
+```json
+{
+  "decisions": [
+    { "id": "0", "decision": "grant", "grant": "allow" },
+    { "id": "1", "decision": "deny" }
+  ],
+  "profile_name": "t3",
+  "confirm_policy_overrides": false
+}
+```
+
+- Each decision names an item by `id` (or `path`) and is `grant`, `deny` or
+  `suppress`. Items without a decision are denied. `suppress` writes the path
+  to `filesystem.suppress_save_prompt`; it is a denial for items that are not
+  `suppressible`.
+- `grant` on a `path` item may replace the suggested access with `allow`,
+  `read` or `write`; the `_file` form follows the item.
+- An item with `policy_override: true` (it adds `bypass_protection` or a raw
+  Seatbelt rule) is saved only when `confirm_policy_overrides` is `true`.
+- A bare `{ "decision": "granted" }` (or any spelling from the list above)
+  answers every item at once, so a yes/no approval endpoint still works.
+- `profile_name` is used only when the session's profile is not already a
+  user profile; it must be a valid name that does not shadow a built-in.
+- A non-`2xx` status, invalid JSON, or a timeout saves nothing.
+
 ## Signed variant
 
 ### Authentication

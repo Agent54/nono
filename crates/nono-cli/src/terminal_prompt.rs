@@ -9,7 +9,7 @@ const CONSENT_INPUT_DELAY: Duration = Duration::from_secs(1);
 
 /// Return whether a controlling terminal is available for a consent prompt.
 pub(crate) fn consent_prompt_available() -> bool {
-    open_tty().is_ok_and(|tty| tty.is_terminal())
+    !crate::prompt_mode::backend_only() && open_tty().is_ok_and(|tty| tty.is_terminal())
 }
 
 /// Read a line from the controlling terminal after discarding type-ahead.
@@ -25,6 +25,11 @@ pub(crate) fn read_consent_line_until(prompt: &str, deadline: Instant) -> Result
 }
 
 fn open_tty() -> Result<std::fs::File> {
+    if crate::prompt_mode::backend_only() {
+        return Err(NonoError::SandboxInit(
+            "terminal prompts are disabled (prompts are backend-only)".to_string(),
+        ));
+    }
     std::fs::OpenOptions::new()
         .read(true)
         .write(true)

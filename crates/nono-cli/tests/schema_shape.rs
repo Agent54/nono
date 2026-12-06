@@ -115,6 +115,7 @@ fn test_schema_top_level_profile_matches_rust_model() {
             "rollback",
             "session_recording",
             "show_approval_view",
+            "prompts",
             "open_urls",
             "allow_launch_services",
             "allow_gpu",
@@ -1236,6 +1237,7 @@ fn test_schema_diagnostics_config_matches_rust_model() {
             "suppress_system_services",
             "redaction",
             "network_denial_audit",
+            "review_backend",
         ],
     );
 }

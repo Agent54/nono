@@ -2387,6 +2387,17 @@ impl LinuxAfUnixMediation {
     }
 }
 
+/// Where nono asks the questions it needs answered.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum PromptsMode {
+    /// Ask on the terminal when no approval backend answers (default).
+    Terminal,
+    /// Never read the terminal. Questions go to an approval backend;
+    /// anything without one is denied.
+    BackendOnly,
+}
+
 /// Diagnostic output controls.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -2406,6 +2417,13 @@ pub struct DiagnosticsConfig {
     /// Budget for recording denied network syscalls individually.
     #[serde(default)]
     pub network_denial_audit: NetworkDenialAuditConfig,
+
+    /// Approval backend that answers the post-exit denied-paths review,
+    /// looked up in `security`, `command_policies` and `network`
+    /// `approval_backends`. When unset, the first of those sections whose
+    /// `approval_defaults` names a backend is used.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub review_backend: Option<String>,
 }
 
 /// Default sustained rate of individually recorded network denials.
@@ -3115,6 +3133,10 @@ pub struct Profile {
     /// after inheritance is resolved.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub show_approval_view: Option<bool>,
+    /// Where nono asks its questions. `backend-only` never reads the
+    /// terminal: questions go to an approval backend or are denied.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prompts: Option<PromptsMode>,
     /// Supervisor-delegated URL opening (e.g., for OAuth2 login flows).
     /// When `None` (absent from JSON), inherits from the base profile.
     /// When `Some`, replaces the base profile's config entirely, allowing
@@ -3280,6 +3302,8 @@ struct ProfileDeserialize {
     #[serde(default)]
     show_approval_view: Option<bool>,
     #[serde(default)]
+    prompts: Option<PromptsMode>,
+    #[serde(default)]
     open_urls: Option<OpenUrlConfig>,
     #[serde(default)]
     allow_launch_services: Option<bool>,
@@ -3324,6 +3348,7 @@ impl From<ProfileDeserialize> for Profile {
             rollback: raw.rollback,
             session_recording: raw.session_recording,
             show_approval_view: raw.show_approval_view,
+            prompts: raw.prompts,
             open_urls: raw.open_urls,
             allow_launch_services: raw.allow_launch_services,
             allow_gpu: raw.allow_gpu,
@@ -4497,6 +4522,11 @@ fn merge_profiles(base: Profile, child: Profile) -> Profile {
                     .burst
                     .or(base.diagnostics.network_denial_audit.burst),
             },
+            review_backend: child
+                .diagnostics
+                .review_backend
+                .clone()
+                .or_else(|| base.diagnostics.review_backend.clone()),
         },
         env_credentials: SecretsConfig {
             mappings: {
@@ -4589,6 +4619,13 @@ fn merge_profiles(base: Profile, child: Profile) -> Profile {
             child.session_recording,
         ),
         show_approval_view: child.show_approval_view.or(base.show_approval_view),
+        // Backend-only is sticky: an extending profile cannot reopen the terminal.
+        prompts: match (base.prompts, child.prompts) {
+            (Some(PromptsMode::BackendOnly), _) | (_, Some(PromptsMode::BackendOnly)) => {
+                Some(PromptsMode::BackendOnly)
+            }
+            (base, child) => child.or(base),
+        },
         open_urls: match child.open_urls {
             Some(child_urls) => Some(child_urls),
             None => base.open_urls,
@@ -7859,6 +7896,7 @@ mod tests {
             },
             session_recording: None,
             show_approval_view: None,
+            prompts: None,
             open_urls: Some(OpenUrlConfig {
                 allow_origins: vec!["https://base.example.com".to_string()],
                 allow_localhost: false,
@@ -7954,6 +7992,7 @@ mod tests {
             },
             session_recording: None,
             show_approval_view: None,
+            prompts: None,
             open_urls: Some(OpenUrlConfig {
                 allow_origins: vec!["https://child.example.com".to_string()],
                 allow_localhost: true,

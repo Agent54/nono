@@ -974,11 +974,240 @@ impl ChainApproval {
     }
 }
 
+/// One profile surface that can declare approval backends: its backend map
+/// and the name its `approval_defaults` picks.
+pub(crate) type ApprovalSurface<'a> =
+    (&'a BTreeMap<String, ApprovalBackendConfig>, Option<&'a str>);
+
+/// The approval backend for questions that belong to no single surface: the
+/// working-directory share question and the post-exit denied-paths review.
+///
+/// `explicit` (`diagnostics.review_backend`) is looked up in every surface,
+/// in order, and must exist. Without it, the first surface whose default
+/// names a backend it declares wins. Surfaces are passed in order
+/// `security`, `command_policies`, `network`.
+pub(crate) fn resolve_general_backend<'a>(
+    explicit: Option<&str>,
+    surfaces: &[ApprovalSurface<'a>],
+) -> Result<Option<(&'a BTreeMap<String, ApprovalBackendConfig>, String)>> {
+    if let Some(name) = explicit {
+        return surfaces
+            .iter()
+            .find(|(backends, _)| backends.contains_key(name))
+            .map(|(backends, _)| Some((*backends, name.to_string())))
+            .ok_or_else(|| {
+                NonoError::ConfigParse(format!(
+                    "diagnostics.review_backend '{name}' is not defined in security, \
+                     command_policies or network approval_backends"
+                ))
+            });
+    }
+    Ok(surfaces.iter().find_map(|(backends, default)| {
+        default
+            .filter(|name| backends.contains_key(*name))
+            .map(|name| (*backends, name.to_string()))
+    }))
+}
+
+/// Unsigned JSON webhook used for requests that carry more than one yes/no
+/// decision (the denied-paths review). Same transport and redirect policy as
+/// approval webhooks; platform-signed backends are not supported here.
+#[derive(Clone)]
+pub(crate) struct ReviewWebhook {
+    name: String,
+    url: String,
+    timeout: Duration,
+    http: ureq::Agent,
+}
+
+/// Default time a reviewer gets to answer a denied-paths review.
+const REVIEW_WEBHOOK_DEFAULT_TIMEOUT: Duration = Duration::from_secs(300);
+
+impl ReviewWebhook {
+    /// Find the webhook that should receive a review for backend `name`.
+    ///
+    /// Returns `Ok(None)` when `name` is (or can only reach) the terminal
+    /// prompt, or is an `all` chain, whose unanimity a single review webhook
+    /// cannot honour. An `any` chain uses its first webhook.
+    pub(crate) fn resolve(
+        backends: &BTreeMap<String, ApprovalBackendConfig>,
+        name: &str,
+    ) -> Result<Option<Self>> {
+        let mut pending = vec![name.to_string()];
+        let mut seen = BTreeSet::new();
+        while let Some(current) = pending.pop() {
+            if !seen.insert(current.clone()) {
+                continue;
+            }
+            let config = backends.get(&current).ok_or_else(|| {
+                NonoError::ConfigParse(format!("unknown approval backend '{current}'"))
+            })?;
+            match config.backend_type {
+                ApprovalBackendType::Webhook => {
+                    return Self::new(&current, config).map(Some);
+                }
+                ApprovalBackendType::Terminal => {}
+                ApprovalBackendType::Chain => {
+                    if config.mode == Some(ApprovalChainMode::Any) {
+                        pending.extend(config.backends.iter().rev().cloned());
+                    }
+                }
+            }
+        }
+        Ok(None)
+    }
+
+    fn new(name: &str, config: &ApprovalBackendConfig) -> Result<Self> {
+        if config.auth.is_some() {
+            return Err(NonoError::ConfigParse(format!(
+                "approval backend '{name}' uses platform auth, which cannot answer a \
+                 denied-paths review; set diagnostics.review_backend to an unsigned webhook"
+            )));
+        }
+        let url = config.url.clone().ok_or_else(|| {
+            NonoError::ConfigParse(format!("approval backend '{name}' webhook missing url"))
+        })?;
+        let target = parse_webhook_target(&url).map_err(|reason| {
+            NonoError::ConfigParse(format!("approval backend '{name}' {reason}"))
+        })?;
+        let timeout = config
+            .timeout_secs
+            .map(Duration::from_secs)
+            .unwrap_or(REVIEW_WEBHOOK_DEFAULT_TIMEOUT);
+        let (http, url) = agent_for_target(target, timeout)?;
+        Ok(Self {
+            name: name.to_string(),
+            url,
+            timeout,
+            http,
+        })
+    }
+
+    pub(crate) fn name(&self) -> &str {
+        &self.name
+    }
+
+    pub(crate) fn timeout(&self) -> Duration {
+        self.timeout
+    }
+
+    /// POST `body` and return the response body. A non-2xx status is an
+    /// error: the caller then saves nothing.
+    pub(crate) fn post(&self, body: &[u8]) -> Result<String> {
+        let mut response = self
+            .http
+            .post(&self.url)
+            .config()
+            .http_status_as_error(false)
+            .build()
+            .header("Content-Type", "application/json")
+            .header(
+                "User-Agent",
+                &format!("nono-cli/{}", env!("CARGO_PKG_VERSION")),
+            )
+            .header(
+                HEADER_TIMEOUT_SECS,
+                &self.timeout.as_secs().max(1).to_string(),
+            )
+            .send(body)
+            .map_err(|e| {
+                NonoError::SandboxInit(format!("review webhook '{}' failed: {e}", self.name))
+            })?;
+        let status = response.status().as_u16();
+        let body = response
+            .body_mut()
+            .with_config()
+            .limit(WEBHOOK_RESPONSE_LIMIT_BYTES)
+            .read_to_string()
+            .map_err(|e| {
+                NonoError::SandboxInit(format!(
+                    "failed to read review webhook '{}' response: {e}",
+                    self.name
+                ))
+            })?;
+        if !(200..300).contains(&status) {
+            return Err(NonoError::SandboxInit(format!(
+                "review webhook '{}' returned HTTP {status}",
+                self.name
+            )));
+        }
+        Ok(body)
+    }
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
     use sha2::Digest as _;
+
+    #[test]
+    fn general_backend_prefers_explicit_name_across_surfaces() {
+        let security = BTreeMap::new();
+        let network = webhook_backends("unix:///run/helper/approval.sock");
+        let surfaces = [(&security, None), (&network, Some("dialog"))];
+
+        let (_, name) = resolve_general_backend(Some("dialog"), &surfaces)
+            .unwrap()
+            .unwrap();
+        assert_eq!(name, "dialog");
+        assert!(resolve_general_backend(Some("missing"), &surfaces).is_err());
+
+        let (_, name) = resolve_general_backend(None, &surfaces).unwrap().unwrap();
+        assert_eq!(name, "dialog");
+        assert!(
+            resolve_general_backend(None, &[(&network, None)])
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn review_webhook_skips_terminal_and_all_chains() {
+        let mut backends = webhook_backends("unix:///run/helper/approval.sock");
+        let chain = |mode| ApprovalBackendConfig {
+            backend_type: ApprovalBackendType::Chain,
+            url: None,
+            timeout_secs: None,
+            mode: Some(mode),
+            backends: vec!["prompt".to_string(), "dialog".to_string()],
+            auth: None,
+        };
+        backends.insert(
+            "prompt".to_string(),
+            ApprovalBackendConfig {
+                backend_type: ApprovalBackendType::Terminal,
+                url: None,
+                timeout_secs: None,
+                mode: None,
+                backends: Vec::new(),
+                auth: None,
+            },
+        );
+        backends.insert("any".to_string(), chain(ApprovalChainMode::Any));
+        backends.insert("all".to_string(), chain(ApprovalChainMode::All));
+
+        assert_eq!(
+            ReviewWebhook::resolve(&backends, "dialog")
+                .unwrap()
+                .unwrap()
+                .name(),
+            "dialog"
+        );
+        assert_eq!(
+            ReviewWebhook::resolve(&backends, "any")
+                .unwrap()
+                .unwrap()
+                .name(),
+            "dialog"
+        );
+        assert!(ReviewWebhook::resolve(&backends, "all").unwrap().is_none());
+        assert!(
+            ReviewWebhook::resolve(&backends, "prompt")
+                .unwrap()
+                .is_none()
+        );
+    }
 
     fn webhook_backends(url: &str) -> BTreeMap<String, ApprovalBackendConfig> {
         let mut backends = BTreeMap::new();

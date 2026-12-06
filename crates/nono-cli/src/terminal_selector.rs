@@ -29,6 +29,11 @@ pub(crate) struct Picker<'a> {
 pub(crate) fn select(picker: &Picker<'_>, items: &[Item]) -> Result<Option<usize>> {
     let count = NonZeroUsize::new(items.len())
         .ok_or_else(|| NonoError::ActionRequired("no choices are available".into()))?;
+    if crate::prompt_mode::backend_only() {
+        return Err(NonoError::ActionRequired(
+            "selection is disabled because prompts are backend-only".into(),
+        ));
+    }
     if !io::stdin().is_terminal() || !io::stdout().is_terminal() {
         return Err(NonoError::ActionRequired(
             "selection requires an interactive terminal".into(),

@@ -181,6 +181,7 @@ impl ProfileDef {
             rollback: self.rollback.clone(),
             session_recording: None,
             show_approval_view: self.show_approval_view,
+            prompts: None,
             open_urls: self.open_urls.clone(),
             allow_launch_services: self.allow_launch_services,
             allow_gpu: self.allow_gpu,
