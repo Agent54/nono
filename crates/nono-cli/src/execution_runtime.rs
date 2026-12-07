@@ -559,6 +559,14 @@ pub(crate) fn execute_sandboxed(plan: LaunchPlan) -> Result<()> {
     // before the sandbox applies and before any approval can be requested.
     crate::approval_runtime::reject_child_replaceable_approval_sockets(&caps, &approval_sockets)?;
 
+    // Direct exec happens after the sandbox is applied, when the program's
+    // path can no longer be inspected; work out the explanation now.
+    let exec_failure_hint = if matches!(strategy, exec_strategy::ExecStrategy::Direct) {
+        exec_strategy::exec_failure_hint(&program_display, &exec_resolved_program, &caps)
+    } else {
+        Vec::new()
+    };
+
     apply_pre_fork_sandbox(
         strategy,
         &caps,
@@ -805,6 +813,7 @@ pub(crate) fn execute_sandboxed(plan: LaunchPlan) -> Result<()> {
         suppressed_system_service_operations: &flags.suppressed_system_service_operations,
         show_approval_view: flags.show_approval_view,
         denial_review: flags.denial_review.as_ref(),
+        exec_failure_hint: &exec_failure_hint,
         startup_timeout: flags
             .startup_timeout_secs
             .filter(|&secs| secs > 0)

@@ -1359,10 +1359,16 @@ fn profile_to_json(
 ) -> serde_json::Value {
     // `name` is taken from `profile.meta.name` (resolved at load time) rather
     // than the invocation argument, so byte-equal comparison between two
-    // fixtures at different paths with the same logical profile works.
+    // fixtures at different paths with the same logical profile works. It
+    // sits under `meta`, like in a profile file, so the output can be saved
+    // and loaded as a profile.
+    let mut meta = serde_json::Map::new();
+    meta.insert("name".into(), serde_json::json!(profile.meta.name));
+    if let Some(description) = profile.meta.description.as_deref() {
+        meta.insert("description".into(), serde_json::json!(description));
+    }
     let mut val = serde_json::json!({
-        "name": profile.meta.name,
-        "description": profile.meta.description.as_deref().unwrap_or(""),
+        "meta": meta,
         "extends": raw_extends.as_ref().map(|v| serde_json::json!(v)).unwrap_or(serde_json::Value::Null),
     });
 
@@ -3586,6 +3592,39 @@ mod tests {
     use super::*;
     use crate::profile::Profile;
     use std::path::PathBuf;
+
+    #[test]
+    fn profile_show_json_loads_back_as_a_profile() {
+        let source = r#"{
+            "extends": "default",
+            "meta": { "name": "roundtrip", "description": "copied from show --json" },
+            "prompts": "backend-only",
+            "filesystem": { "allow": ["~/.cache/x"] },
+            "network": { "open_port": [4096], "open_port_range": [[4100, 4102]] },
+            "diagnostics": { "review_backend": "dialog" },
+            "security": {
+                "approval_backends": { "dialog": { "type": "webhook", "url": "unix:///tmp/a.sock" } },
+                "approval_defaults": { "backend": "dialog" }
+            }
+        }"#;
+        let profile: Profile = serde_json::from_str(source).expect("source profile");
+        let shown = profile_to_json("roundtrip", &profile, &Some(vec!["default".to_string()]));
+        assert!(shown.get("name").is_none(), "no top-level name: {shown}");
+        let reloaded: Profile = serde_json::from_value(shown.clone())
+            .unwrap_or_else(|e| panic!("show --json output must load as a profile: {e}\n{shown}"));
+        assert_eq!(reloaded.meta.name, "roundtrip");
+        assert_eq!(
+            reloaded.meta.description.as_deref(),
+            Some("copied from show --json")
+        );
+        assert_eq!(reloaded.network.open_port_range, vec![[4100, 4102]]);
+        assert_eq!(reloaded.prompts, Some(profile::PromptsMode::BackendOnly));
+        assert_eq!(
+            reloaded.diagnostics.review_backend.as_deref(),
+            Some("dialog")
+        );
+        assert!(reloaded.security.approval_backends.contains_key("dialog"));
+    }
 
     #[test]
     fn session_socket_auth_survives_profile_show_and_cannot_be_lost_in_manifest_export() {

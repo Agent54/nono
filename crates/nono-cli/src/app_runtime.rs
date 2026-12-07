@@ -26,6 +26,19 @@ pub(crate) fn run(cli: Cli) -> Result<()> {
     dispatch_command(cli.command, cli.silent, &mut update_handle)
 }
 
+/// A sandbox cannot start a second session inside itself: its proxy cannot
+/// bind and its own grants cap whatever the inner profile asks for. Say so
+/// up front instead of failing later with an unrelated EPERM.
+fn reject_nested_session(command: &str) -> Result<()> {
+    if std::env::var_os("NONO_CAP_FILE").is_none() {
+        return Ok(());
+    }
+    Err(nono::NonoError::ConfigParse(format!(
+        "already inside a nono session (NONO_CAP_FILE is set); `nono {command}` cannot start \
+         another one in it. Exit the current session first and run this from a normal shell."
+    )))
+}
+
 fn start_update_check_handle(cli: &Cli) -> Option<update_check::UpdateCheckHandle> {
     if !cli.silent && allows_pre_exec_update_check(&cli.command) {
         update_check::start_background_check()
@@ -41,12 +54,15 @@ fn dispatch_command(
 ) -> Result<()> {
     match command {
         Commands::Run(args) => {
+            reject_nested_session("run")?;
             run_command_with_update(update_handle, silent, || run_or_detach(*args, silent))
         }
         Commands::Shell(args) => {
+            reject_nested_session("shell")?;
             run_command_with_banner_and_update(update_handle, silent, || run_shell(*args, silent))
         }
         Commands::Wrap(args) => {
+            reject_nested_session("wrap")?;
             run_command_with_banner_and_update(update_handle, silent, || run_wrap(*args, silent))
         }
         Commands::Why(args) => run_command_with_update(update_handle, silent, || run_why(*args)),

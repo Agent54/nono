@@ -318,6 +318,8 @@ pub struct ExecConfig<'a> {
     /// Webhook that answers the post-exit denied-paths review instead of
     /// the terminal screen.
     pub denial_review: Option<&'a crate::approval_runtime::ReviewWebhook>,
+    /// Printed when direct exec fails; built before the sandbox is applied.
+    pub exec_failure_hint: &'a [String],
     /// Seccomp-notify policy for this session. Controls which notify fds are
     /// installed in the child and how the supervisor handles their events.
     #[cfg(target_os = "linux")]
@@ -518,8 +520,93 @@ pub fn execute_direct(config: &ExecConfig<'_>) -> Result<()> {
 
     let err = cmd.exec();
 
-    // exec() only returns if there's an error
+    // exec() only returns if there's an error: say what the profile is
+    // missing instead of a bare EPERM.
+    for line in config.exec_failure_hint {
+        eprintln!("{line}");
+    }
     Err(NonoError::CommandExecution(err))
+}
+
+/// Explain an exec that would fail inside the sandbox, from what the profile
+/// grants. Diagnostics only; reads file metadata and at most a shebang line.
+/// Call it before the sandbox is applied, while the paths can still be
+/// resolved.
+pub(crate) fn exec_failure_hint(
+    program: &str,
+    resolved: &std::path::Path,
+    caps: &CapabilitySet,
+) -> Vec<String> {
+    use std::io::Read as _;
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let canonical = nono::try_canonicalize(resolved);
+    let shown = canonical.display().to_string();
+    let readable = |path: &std::path::Path| {
+        caps.path_covered_with_access(&nono::try_canonicalize(path), nono::AccessMode::Read)
+    };
+    let grant_fix = |path: &std::path::Path| -> Vec<String> {
+        let mut fix = vec!["[nono] Fix: grant read access, for example:".to_string()];
+        if let Some(dir) = path.parent() {
+            fix.push(format!("[nono]   --read {}", dir.display()));
+        }
+        fix.push(format!("[nono]   --read-file {}", path.display()));
+        fix
+    };
+
+    let mut lines = Vec::new();
+    if cfg!(target_os = "macos")
+        && std::fs::metadata(&canonical).is_ok_and(|m| m.permissions().mode() & 0o6000 != 0)
+    {
+        lines.push(format!(
+            "[nono] '{program}' resolved to {shown}, which is a setuid/setgid program."
+        ));
+        lines.push(
+            "[nono] macOS never runs setuid or setgid programs inside a sandbox \
+             (logged as forbidden-exec-sugid); no profile grant changes that."
+                .to_string(),
+        );
+        lines.push(
+            "[nono] Use a non-setuid alternative, or run that step outside nono.".to_string(),
+        );
+        return lines;
+    }
+    if !readable(&canonical) {
+        lines.push(format!(
+            "[nono] '{program}' was resolved at {shown}, but it is not readable inside the \
+             sandbox, and a program has to be readable to run."
+        ));
+        lines.extend(grant_fix(&canonical));
+        return lines;
+    }
+    let mut head = [0u8; 256];
+    let read = std::fs::File::open(&canonical)
+        .and_then(|mut f| f.read(&mut head))
+        .unwrap_or(0);
+    if read > 2 && head.starts_with(b"#!") {
+        let line = String::from_utf8_lossy(&head[2..read]);
+        let interpreter = line
+            .lines()
+            .next()
+            .and_then(|l| l.split_whitespace().next())
+            .map(std::path::PathBuf::from);
+        if let Some(interpreter) = interpreter.filter(|i| i.is_absolute())
+            && !readable(&interpreter)
+        {
+            lines.push(format!(
+                "[nono] '{program}' is a script for {}, which is not readable inside the sandbox.",
+                interpreter.display()
+            ));
+            lines.extend(grant_fix(&nono::try_canonicalize(&interpreter)));
+            return lines;
+        }
+    }
+    lines.push(format!(
+        "[nono] '{program}' resolved to {shown} and is readable, but it could not be started. \
+         A library, its interpreter or its working directory may be outside the sandbox; \
+         run with -v to list the granted paths."
+    ));
+    lines
 }
 
 /// Execute a command using the Supervised strategy (fork first, sandbox only child).
@@ -5378,6 +5465,27 @@ mod tests {
     #[test]
     fn test_exec_strategy_default_is_supervised() {
         assert_eq!(ExecStrategy::default(), ExecStrategy::Supervised);
+    }
+
+    #[test]
+    fn exec_failure_hint_names_unreadable_program_and_interpreter() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let script = dir.path().join("tool.sh");
+        std::fs::write(&script, "#!/nono-test-missing/bin/interp\necho hi\n").expect("script");
+
+        let hint = exec_failure_hint("tool.sh", &script, &CapabilitySet::new()).join("\n");
+        assert!(hint.contains("is not readable inside the"), "{hint}");
+        assert!(hint.contains("--read-file"), "{hint}");
+
+        let mut caps = CapabilitySet::new();
+        caps.add_fs(
+            nono::FsCapability::new_dir(dir.path(), nono::AccessMode::Read).expect("grant"),
+        );
+        let hint = exec_failure_hint("tool.sh", &script, &caps).join("\n");
+        assert!(
+            hint.contains("is a script for /nono-test-missing/bin/interp"),
+            "{hint}"
+        );
     }
 
     #[test]
