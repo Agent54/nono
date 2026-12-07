@@ -1061,7 +1061,10 @@ impl ProxyState {
     /// `network.approval_backends` backend is configured. Shared by the
     /// CONNECT and plain-HTTP forward paths so both use the same backend,
     /// session cache, and in-flight prompt coalescing.
-    fn network_approval(&self) -> Option<connect::NetworkApproval<'_>> {
+    fn network_approval(
+        &self,
+        client: Option<std::net::SocketAddr>,
+    ) -> Option<connect::NetworkApproval<'_>> {
         self.network_approval_backend
             .as_ref()
             .map(|backend| connect::NetworkApproval {
@@ -1069,6 +1072,7 @@ impl ProxyState {
                 session_decisions: self.network_session_decisions.as_ref(),
                 in_flight: self.network_inflight.as_ref(),
                 session_id: &self.network_session_id,
+                client,
             })
     }
 }
@@ -2111,7 +2115,7 @@ async fn handle_connection(mut stream: tokio::net::TcpStream, state: &ProxyState
 
         // Interactive approval for CONNECT hosts not on the allowlist. Not
         // applied to the chained external-proxy path (that upstream enforces).
-        let network_approval = state.network_approval();
+        let network_approval = state.network_approval(stream.peer_addr().ok());
 
         if let Some(ext_config) = use_external {
             external::handle_external_proxy(
@@ -2377,7 +2381,7 @@ async fn handle_forward_http(
     let network_approval = if chain_external {
         None
     } else {
-        state.network_approval()
+        state.network_approval(stream.peer_addr().ok())
     };
     let (resolved_addrs, approved_backend) = match connect::authorize_host(
         audit::ProxyMode::Reverse,

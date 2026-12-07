@@ -22,6 +22,7 @@ pub mod audit;
 pub mod auth;
 pub mod aws;
 pub mod capture;
+pub(crate) mod client_pid;
 pub mod config;
 pub mod connect;
 pub mod credential;

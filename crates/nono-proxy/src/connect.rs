@@ -157,6 +157,9 @@ pub struct NetworkApproval<'a> {
     pub in_flight: &'a InFlightMap,
     /// Session identifier recorded in the approval request.
     pub session_id: &'a str,
+    /// The sandboxed client's end of the proxy connection, used to find the
+    /// process that asked (`child_pid`). `None` when unknown.
+    pub client: Option<std::net::SocketAddr>,
 }
 
 impl NetworkApproval<'_> {
@@ -555,6 +558,18 @@ async fn run_prompt(
     port: u16,
     key: &(String, u16),
 ) -> ApprovalDecision {
+    // Looking up the owner of the client socket reads process tables; do it
+    // off the async workers, and only when a prompt is actually needed.
+    let child_pid = match approval.client {
+        Some(client) => {
+            tokio::task::spawn_blocking(move || crate::client_pid::pid_for_loopback_client(client))
+                .await
+                .ok()
+                .flatten()
+                .unwrap_or(0)
+        }
+        None => 0,
+    };
     let request = ApprovalRequest::Network {
         // One identity per attempt; the backend retains it across retries/polls.
         request_id: uuid::Uuid::new_v4().to_string(),
@@ -563,7 +578,7 @@ async fn run_prompt(
         protocol: "tcp".to_string(),
         resolved_ips: Vec::new(),
         reason: None,
-        child_pid: 0,
+        child_pid,
         session_id: approval.session_id.to_string(),
     };
     let configured_timeout = approval.backend.approval_timeout();
@@ -1036,6 +1051,7 @@ mod tests {
             session_decisions: &decisions,
             in_flight: &in_flight,
             session_id: "test",
+            client: None,
         };
 
         assert_eq!(approval.cached_decision(&("a.com".to_string(), 443)), None);
@@ -1067,6 +1083,7 @@ mod tests {
             session_decisions: &decisions,
             in_flight: &in_flight,
             session_id: "test",
+            client: None,
         };
         let filter = ProxyFilter::allow_all();
 
@@ -1117,6 +1134,7 @@ mod tests {
             session_decisions: &decisions,
             in_flight: &in_flight,
             session_id: "test",
+            client: None,
         };
         let filter = ProxyFilter::new(&[]);
 
@@ -1152,6 +1170,7 @@ mod tests {
             session_decisions: &decisions,
             in_flight: &in_flight,
             session_id: "test",
+            client: None,
         };
         let filter = ProxyFilter::new(&[]);
 
@@ -1188,6 +1207,7 @@ mod tests {
             session_decisions: &decisions,
             in_flight: &in_flight,
             session_id: "test",
+            client: None,
         };
         let filter = ProxyFilter::new(&[]);
 
@@ -1230,6 +1250,7 @@ mod tests {
             session_decisions: &decisions,
             in_flight: &in_flight,
             session_id: "test",
+            client: None,
         };
         let filter = ProxyFilter::new(&[]);
 
@@ -1291,6 +1312,7 @@ mod tests {
                 session_decisions: &decisions,
                 in_flight: &in_flight,
                 session_id: "queued",
+                client: None,
             };
             let key = ("blocked.example.com".to_string(), 443);
             let (decision, ()) = tokio::join!(
@@ -1354,6 +1376,7 @@ mod tests {
             session_decisions: &decisions,
             in_flight: &in_flight,
             session_id: "test",
+            client: None,
         };
         let filter = ProxyFilter::new(&[]);
 
@@ -1445,6 +1468,7 @@ mod tests {
             session_decisions: &decisions,
             in_flight: &in_flight,
             session_id: "test",
+            client: None,
         };
         let filter = ProxyFilter::new_strict(&[]);
         let result = deny_not_allowed("127.0.0.1");
@@ -1504,6 +1528,7 @@ mod tests {
             session_decisions: &decisions,
             in_flight: &in_flight,
             session_id: "test",
+            client: None,
         };
         let allowed = ProxyFilter::new_strict(&[]);
         let denied = ProxyFilter::new_strict(&[]).with_denied_hosts(&["127.0.0.1".to_string()]);
