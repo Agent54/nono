@@ -197,6 +197,14 @@ nono run -a ./src -a ./tests -- command
 
 Can be specified multiple times to allow multiple directories.
 
+#### `--allow-create`
+
+Like `--allow`, but creates the directory (mode `0700`, with any missing parents) when it does not exist yet, so a program can start with a fresh data or cache directory. The path passes the same protected-path checks as `--allow` before anything is created, a path that exists but is not a directory is an error, and `--dry-run` creates nothing.
+
+```bash
+nono run --allow-create ~/.my-agent/cache -- my-agent
+```
+
 #### `--read`, `-r`
 
 Grant read-only access to a directory.

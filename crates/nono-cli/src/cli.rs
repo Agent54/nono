@@ -1095,6 +1095,10 @@ pub struct SandboxArgs {
     )]
     pub allow: Vec<PathBuf>,
 
+    /// Like --allow, but create the directory first (mode 0700) when it does not exist
+    #[arg(long, value_name = "DIR", help_heading = "FILESYSTEM")]
+    pub allow_create: Vec<PathBuf>,
+
     /// Allow read-only access to a directory (recursive)
     #[arg(long, short = 'r', value_name = "DIR", help_heading = "FILESYSTEM")]
     pub read: Vec<PathBuf>,
@@ -1709,6 +1713,10 @@ pub struct WrapSandboxArgs {
     )]
     pub allow: Vec<PathBuf>,
 
+    /// Like --allow, but create the directory first (mode 0700) when it does not exist
+    #[arg(long, value_name = "DIR", help_heading = "FILESYSTEM")]
+    pub allow_create: Vec<PathBuf>,
+
     /// Allow read-only access to a directory (recursive)
     #[arg(long, short = 'r', value_name = "DIR", help_heading = "FILESYSTEM")]
     pub read: Vec<PathBuf>,
@@ -1945,6 +1953,7 @@ impl From<WrapSandboxArgs> for SandboxArgs {
             managed_profile: None,
             policy_session: None,
             allow: args.allow,
+            allow_create: args.allow_create,
             read: args.read,
             write: args.write,
             allow_file: args.allow_file,

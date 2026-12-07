@@ -582,6 +582,49 @@ pub trait CapabilitySetExt {
     fn from_profile(profile: &Profile, workdir: &Path, args: &SandboxArgs) -> Result<PreparedCaps>;
 }
 
+/// Grant `--allow-create` directories read+write, creating any that do not
+/// exist yet. Each path passes the same protected-path checks as `--allow`
+/// before anything is created; a dry run creates nothing.
+fn add_allow_create_dirs(
+    caps: &mut CapabilitySet,
+    args: &SandboxArgs,
+    protected_roots: &ProtectedRoots,
+    allow_parent_of_protected: bool,
+) -> Result<()> {
+    use std::os::unix::fs::DirBuilderExt as _;
+    for path in &args.allow_create {
+        validate_requested_dir(path, "CLI", protected_roots, allow_parent_of_protected)?;
+        match std::fs::symlink_metadata(path) {
+            Ok(meta) if meta.is_dir() || (meta.file_type().is_symlink() && path.is_dir()) => {}
+            Ok(_) => {
+                return Err(NonoError::ConfigParse(format!(
+                    "--allow-create {}: exists and is not a directory",
+                    path.display()
+                )));
+            }
+            Err(_) if args.dry_run => {
+                info!("--allow-create would create {}", path.display());
+                continue;
+            }
+            Err(_) => {
+                std::fs::DirBuilder::new()
+                    .recursive(true)
+                    .mode(0o700)
+                    .create(path)
+                    .map_err(|e| {
+                        NonoError::ConfigParse(format!(
+                            "--allow-create {}: cannot create directory: {e}",
+                            path.display()
+                        ))
+                    })?;
+                info!("Created {} for --allow-create", path.display());
+            }
+        }
+        caps.add_fs(FsCapability::new_dir(path, AccessMode::ReadWrite)?);
+    }
+    Ok(())
+}
+
 impl CapabilitySetExt for CapabilitySet {
     fn from_args(args: &SandboxArgs) -> Result<PreparedCaps> {
         let mut caps = CapabilitySet::new();
@@ -601,6 +644,7 @@ impl CapabilitySetExt for CapabilitySet {
                 caps.add_fs(cap);
             }
         }
+        add_allow_create_dirs(&mut caps, args, &protected_roots, false)?;
 
         for path in &args.read {
             validate_requested_dir(path, "CLI", &protected_roots, false)?;
@@ -1243,6 +1287,7 @@ fn add_cli_overrides(
             caps.add_fs(cap);
         }
     }
+    add_allow_create_dirs(caps, args, &protected_roots, allow_parent_of_protected)?;
 
     for path in &args.read {
         validate_requested_dir(path, "CLI", &protected_roots, allow_parent_of_protected)?;
