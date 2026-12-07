@@ -90,10 +90,13 @@ impl ProfileSection {
     }
 }
 
+/// Non-filesystem grants offered next to path grants. `LocalPort` keeps the
+/// port number in the item's `origin` text as `localhost:<port>`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum UrlItemKind {
     Origin,
     Localhost,
+    LocalPort(u16),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -228,6 +231,14 @@ fn extract_denial_items(patch: &profile::Profile) -> Vec<DenialItem> {
         }
     }
 
+    for port in &patch.network.open_port {
+        items.push(DenialItem::Url {
+            origin: format!("localhost:{port}"),
+            kind: UrlItemKind::LocalPort(*port),
+            action: UrlItemAction::Grant,
+        });
+    }
+
     items
 }
 
@@ -274,24 +285,11 @@ pub(crate) fn offer_save_run_profile(offer: &ProfileSaveOffer<'_>) -> Result<()>
         return Ok(());
     }
 
-    let Some(mut patch) = build_run_profile_patch(
-        offer.policy_explanations,
-        offer.error_observation,
-        offer.caps,
-        offer.sandbox_violations,
-        offer.ignored_denial_paths,
-    )?
-    else {
-        // No filesystem patch — but we may still have URL denials
-        return offer_url_only_save(offer.url_denials, offer.command, offer.compared_profile);
+    // Filesystem, URL and local-port suggestions in one patch, so the
+    // selector lists them together.
+    let Some(patch) = build_review_patch(offer)? else {
+        return Ok(());
     };
-
-    // Merge URL grants into the filesystem patch profile so extract_denial_items
-    // picks them up alongside filesystem items. The URL patch only sets
-    // open_urls, so merging touches nothing else in the filesystem patch.
-    if let Some(url_patch) = build_url_patch(offer.url_denials) {
-        merge_profile_patch(&mut patch, &url_patch);
-    }
 
     let Some(cmd_name) = offer_command_name(offer.command) else {
         return Ok(());
@@ -312,35 +310,6 @@ pub(crate) fn offer_save_run_profile(offer: &ProfileSaveOffer<'_>) -> Result<()>
             )
         }
         None => offer_save_text_prompt(&patch, &cmd_name, offer.command, offer.compared_profile),
-    }
-}
-
-/// Offer profile save when only URL denials exist (no filesystem patch).
-fn offer_url_only_save(
-    url_denials: &[UrlDenialRecord],
-    command: &[std::ffi::OsString],
-    compared_profile: Option<&str>,
-) -> Result<()> {
-    if url_denials.is_empty() {
-        return Ok(());
-    }
-
-    let Some(url_patch) = build_url_patch(url_denials) else {
-        return Ok(());
-    };
-
-    let Some(cmd_name) = offer_command_name(command) else {
-        return Ok(());
-    };
-
-    match interactive_denial_selector(&url_patch)? {
-        Some(items) => {
-            let Some(combined_patch) = build_combined_patch_from_items(&items) else {
-                return Ok(());
-            };
-            offer_save_with_patch(&combined_patch, &cmd_name, command, compared_profile)
-        }
-        None => offer_save_text_prompt(&url_patch, &cmd_name, command, compared_profile),
     }
 }
 
@@ -491,15 +460,17 @@ fn review_items(items: &[DenialItem]) -> Vec<ReviewItem> {
                 kind: match kind {
                     UrlItemKind::Origin => "url_origin",
                     UrlItemKind::Localhost => "url_localhost",
+                    UrlItemKind::LocalPort(_) => "port",
                 },
                 path: match kind {
-                    UrlItemKind::Origin => origin.clone(),
+                    UrlItemKind::Origin | UrlItemKind::LocalPort(_) => origin.clone(),
                     UrlItemKind::Localhost => "localhost".to_string(),
                 },
                 access: None,
                 suggested_grant: match kind {
                     UrlItemKind::Origin => "open_urls.allow_origins",
                     UrlItemKind::Localhost => "open_urls.allow_localhost",
+                    UrlItemKind::LocalPort(_) => "network.open_port",
                 },
                 policy_override: false,
                 suppressible: false,
@@ -534,7 +505,7 @@ fn apply_review_response(items: &mut [DenialItem], response: &ReviewResponse) ->
                 items.iter().position(|item| match item {
                     DenialItem::Fs { path: p, .. } => p == path,
                     DenialItem::Url { origin, kind, .. } => match kind {
-                        UrlItemKind::Origin => origin == path,
+                        UrlItemKind::Origin | UrlItemKind::LocalPort(_) => origin == path,
                         UrlItemKind::Localhost => path == "localhost",
                     },
                 })
@@ -616,13 +587,25 @@ fn build_review_patch(offer: &ProfileSaveOffer<'_>) -> Result<Option<profile::Pr
         offer.ignored_denial_paths,
     )?;
     let url_patch = build_url_patch(offer.url_denials);
-    Ok(match (fs_patch, url_patch) {
-        (Some(mut patch), Some(urls)) => {
-            merge_profile_patch(&mut patch, &urls);
-            Some(patch)
+    let ports: Vec<u16> = offer
+        .port_denials
+        .iter()
+        .copied()
+        .filter(|port| !offer.caps.localhost_ports().contains(port))
+        .collect();
+    let port_patch = (!ports.is_empty()).then(|| {
+        let mut patch = profile::Profile::default();
+        patch.network.open_port = ports;
+        patch
+    });
+    let mut combined: Option<profile::Profile> = None;
+    for part in [fs_patch, url_patch, port_patch].into_iter().flatten() {
+        match combined.as_mut() {
+            Some(patch) => merge_profile_patch(patch, &part),
+            None => combined = Some(part),
         }
-        (patch, urls) => patch.or(urls),
-    })
+    }
+    Ok(combined)
 }
 
 /// Identity of a review item across batches: what it would save, and where.
@@ -632,6 +615,7 @@ fn review_key(item: &DenialItem) -> String {
         DenialItem::Url { origin, kind, .. } => match kind {
             UrlItemKind::Origin => format!("{origin}|open_urls.allow_origins"),
             UrlItemKind::Localhost => "localhost|open_urls.allow_localhost".to_string(),
+            UrlItemKind::LocalPort(_) => format!("{origin}|network.open_port"),
         },
     }
 }
@@ -1314,6 +1298,12 @@ pub(crate) fn print_patch_preview(patch: &profile::Profile) {
     let has_entries = sections.iter().any(|(_, paths)| !paths.is_empty());
     let has_unsafe_rules =
         !patch.unsafe_macos_seatbelt_rules.is_empty() || !nested_unsafe_rules.is_empty();
+    if !patch.network.open_port.is_empty() {
+        prompt_println("[nono] Local ports to open (network.open_port):");
+        for port in &patch.network.open_port {
+            prompt_println(&format!("  localhost:{port}"));
+        }
+    }
     if !has_entries && patch.filesystem.bypass_protection.is_empty() && !has_unsafe_rules {
         return;
     }
@@ -1836,6 +1826,17 @@ fn render_denial_selector(
                         String::new(),
                         format!("  ({})", theme::fg("allow-localhost", t.overlay)),
                     ),
+                    UrlItemKind::LocalPort(_) => {
+                        let port_display = if selected {
+                            format!("{}", theme::fg(origin, t.text).bold())
+                        } else {
+                            format!("{}", theme::fg(origin, t.subtext))
+                        };
+                        (
+                            port_display,
+                            format!("  ({})", theme::fg("network.open_port", t.overlay)),
+                        )
+                    }
                 };
 
                 tty_ln!(
@@ -2056,6 +2057,11 @@ fn build_combined_patch_from_items(items: &[DenialItem]) -> Option<profile::Prof
                         }
                         UrlItemKind::Localhost => {
                             localhost_grant = true;
+                        }
+                        UrlItemKind::LocalPort(port) => {
+                            if !patch.network.open_port.contains(port) {
+                                patch.network.open_port.push(*port);
+                            }
                         }
                     }
                 }
@@ -2438,6 +2444,48 @@ pub(crate) fn merge_profile_patch(profile: &mut profile::Profile, patch: &profil
             urls.allow_localhost = true;
         }
     }
+
+    for port in &patch.network.open_port {
+        if !profile.network.open_port.contains(port) {
+            profile.network.open_port.push(*port);
+        }
+    }
+}
+
+/// Localhost ports the command reported as refused (`connect EPERM
+/// 127.0.0.1:4096`, `listen EPERM ... :3000`). macOS does not log these
+/// denials, so the command's own output is the only source.
+pub(crate) fn localhost_port_denials(output: &str) -> Vec<u16> {
+    const LOOPBACK: &[&str] = &["127.0.0.1", "localhost", "::1", "0.0.0.0", "::"];
+    let mut ports = BTreeSet::new();
+    for line in output.lines() {
+        let lower = line.to_ascii_lowercase();
+        let refused = lower.contains("eperm")
+            || lower.contains("operation not permitted")
+            || lower.contains("eacces");
+        let socket_call =
+            lower.contains("connect") || lower.contains("listen") || lower.contains("bind");
+        if !refused || !socket_call {
+            continue;
+        }
+        for token in
+            line.split(|c: char| c.is_whitespace() || matches!(c, ',' | '\'' | '"' | '(' | ')'))
+        {
+            let Some((host, port)) = token.rsplit_once(':') else {
+                continue;
+            };
+            let host = host.trim_start_matches('[').trim_end_matches(']');
+            if !LOOPBACK.contains(&host) {
+                continue;
+            }
+            if let Ok(port) = port.parse::<u16>()
+                && port != 0
+            {
+                ports.insert(port);
+            }
+        }
+    }
+    ports.into_iter().collect()
 }
 
 /// Build a profile patch containing only open_urls fields from URL denial records.
@@ -2524,6 +2572,34 @@ mod tests {
 
     fn review_response(json: &str) -> ReviewResponse {
         serde_json::from_str(json).expect("review response")
+    }
+
+    #[test]
+    fn localhost_port_denials_come_from_refused_socket_calls() {
+        let output = "Error: connect EPERM 127.0.0.1:4096\n\
+            Error: listen EPERM: operation not permitted 0.0.0.0:3000\n\
+            bind EACCES [::1]:8080\n\
+            fetch failed: getaddrinfo ENOTFOUND example.com:443\n\
+            connected to 127.0.0.1:5000\n";
+        assert_eq!(localhost_port_denials(output), vec![3000, 4096, 8080]);
+    }
+
+    #[test]
+    fn granted_port_item_opens_the_port() {
+        let mut patch = profile::Profile::default();
+        patch.network.open_port = vec![4096];
+        let items = extract_denial_items(&patch);
+        let json = serde_json::to_value(review_items(&items)).expect("json");
+        assert_eq!(json[0]["kind"], "port");
+        assert_eq!(json[0]["path"], "localhost:4096");
+        assert_eq!(json[0]["suggested_grant"], "network.open_port");
+        let saved = build_combined_patch_from_items(&items).expect("patch");
+        assert_eq!(saved.network.open_port, vec![4096]);
+
+        let mut existing = profile::Profile::default();
+        existing.network.open_port = vec![3000, 4096];
+        merge_profile_patch(&mut existing, &saved);
+        assert_eq!(existing.network.open_port, vec![3000, 4096]);
     }
 
     #[test]

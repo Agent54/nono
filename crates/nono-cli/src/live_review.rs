@@ -119,6 +119,7 @@ fn run(context: &LiveReviewContext, stop: &AtomicBool, reviewed: &Mutex<BTreeSet
             sandbox_violations: &violations,
             ignored_denial_paths: &context.ignored_denial_paths,
             url_denials: &[],
+            port_denials: &[],
             review: Some(&context.webhook),
             session_id: context.session_id.as_deref(),
             already_reviewed: Some(reviewed),

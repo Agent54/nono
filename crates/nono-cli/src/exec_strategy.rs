@@ -114,6 +114,8 @@ pub(crate) struct ProfileSaveOffer<'a> {
     pub(crate) sandbox_violations: &'a [nono::SandboxViolation],
     pub(crate) ignored_denial_paths: &'a [std::path::PathBuf],
     pub(crate) url_denials: &'a [UrlDenialRecord],
+    /// Localhost ports the command reported as refused.
+    pub(crate) port_denials: &'a [u16],
     /// Send the review to this webhook instead of drawing it on the terminal.
     pub(crate) review: Option<&'a crate::approval_runtime::ReviewWebhook>,
     pub(crate) session_id: Option<&'a str>,
@@ -1917,6 +1919,7 @@ pub fn execute_supervised<F: FnMut(i32) -> bool>(
                     Some(config.current_dir),
                 )
             };
+            let port_denials = crate::profile_save_runtime::localhost_port_denials(&pty_screen);
             let tool_sandbox_policy_denial =
                 output_contains_tool_sandbox_policy_denial(&pty_screen)
                     || config.tool_sandbox_runtime.is_some_and(
@@ -2098,7 +2101,9 @@ pub fn execute_supervised<F: FnMut(i32) -> bool>(
                     &prompt_error_observation,
                     &visible_sandbox_violations,
                     &url_denials,
-                ) {
+                )
+                || (!specialized_diagnostic && !config.no_diagnostics && !port_denials.is_empty())
+            {
                 // Clear the forwarding target before prompting. The child is
                 // already dead; keeping CHILD_PID set would cause forward_signal
                 // to send Ctrl-C to the dead PID, swallowing it silently.
@@ -2112,6 +2117,7 @@ pub fn execute_supervised<F: FnMut(i32) -> bool>(
                     sandbox_violations: &visible_sandbox_violations,
                     ignored_denial_paths: config.ignored_denial_paths,
                     url_denials: &url_denials,
+                    port_denials: &port_denials,
                     review: config.denial_review,
                     session_id: pty_session_id.or_else(|| supervisor.map(|s| s.session_id)),
                     already_reviewed: live_reviewed.as_deref(),

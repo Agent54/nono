@@ -239,6 +239,7 @@ impl Session {
                     session_decisions: &self.decisions,
                     in_flight: &self.in_flight,
                     session_id: self.id,
+                    client: None,
                 };
                 let result = handle_connect(
                     &line,

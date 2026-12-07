@@ -344,10 +344,13 @@ apply from the next run, because a running Seatbelt sandbox cannot be widened.
 Each item is sent once per session; the review at exit only lists items no
 earlier review has sent.
 
-`kind` is `path`, `seatbelt_rule`, `url_origin` or `url_localhost`.
+`kind` is `path`, `seatbelt_rule`, `url_origin`, `url_localhost` or `port`.
 `suggested_grant` is the profile field the grant goes to (`allow`, `read`,
 `write`, their `_file` forms, `unsafe_macos_seatbelt_rules`,
-`open_urls.allow_origins`, `open_urls.allow_localhost`). `profile` is where the
+`open_urls.allow_origins`, `open_urls.allow_localhost`, `network.open_port`).
+A `port` item (`localhost:<port>`) comes from the command's own output, such
+as `connect EPERM 127.0.0.1:4096`: macOS does not log refused local-port
+connections, so these are only found when the command runs in a terminal. `profile` is where the
 grants are saved unless the response names another one; only the program name
 is sent, never its arguments.
 
