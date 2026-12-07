@@ -405,6 +405,7 @@ All filesystem grants, denials, and deny-rule exemptions live under this single 
 | `deny`              | array of string | Paths denied filesystem access. Supports glob patterns (see below). |
 | `bypass_protection` | array of string | Paths exempted from deny groups. **This flag does not implicitly grant access** — a matching filesystem or Unix socket field must also grant access. Supports glob patterns (see below). |
 | `suppress_save_prompt` | array of string | Paths whose runtime denials should not be offered in save-profile prompts. Does not grant access or hide diagnostics. |
+| `list` | array of string | macOS only. Directories whose entries may be listed or watched (names, sizes and times of direct children) without reading any file or entering subdirectories, e.g. a parent folder a tool watches for new worktrees. Rejected inside a denied path; ignored with a warning on Linux. |
 
 All path fields support variable expansion (see Section 6).
 

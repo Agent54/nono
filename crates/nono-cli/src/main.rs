@@ -75,6 +75,7 @@ mod relay_prompt_gate;
 mod remote_run;
 #[cfg(target_os = "linux")]
 mod resource_cgroup;
+mod restart;
 mod rollback_commands;
 mod rollback_preflight;
 mod rollback_runtime;

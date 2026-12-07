@@ -601,7 +601,7 @@ pub(crate) fn escape_seatbelt_path(path: &str) -> Result<String> {
     Ok(result)
 }
 
-fn escape_seatbelt_regex_path(path: &str) -> Result<String> {
+pub(crate) fn escape_seatbelt_regex_path(path: &str) -> Result<String> {
     let mut out = String::with_capacity(path.len() + 8);
     for c in path.chars() {
         if c.is_control() {

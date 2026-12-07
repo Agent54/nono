@@ -1429,6 +1429,7 @@ fn profile_to_json(
         "deny": profile.filesystem.deny,
         "bypass_protection": profile.filesystem.bypass_protection,
         "suppress_save_prompt": profile.filesystem.suppress_save_prompt,
+        "list": profile.filesystem.list,
     });
 
     // Groups and commands are emitted only when populated, so default-empty

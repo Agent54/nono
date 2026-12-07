@@ -616,6 +616,68 @@ fn build_review_patch(offer: &ProfileSaveOffer<'_>) -> Result<Option<profile::Pr
     Ok(combined)
 }
 
+/// `capability_type` of the request asking whether to restart a running
+/// command so grants saved during the session take effect.
+const RESTART_OFFER_CAPABILITY_TYPE: &str = "restart_offer";
+
+#[derive(serde::Serialize)]
+struct RestartOfferEnvelope<'a> {
+    backend: &'a str,
+    request: RestartOfferRequest<'a>,
+}
+
+#[derive(serde::Serialize)]
+struct RestartOfferRequest<'a> {
+    capability_type: &'static str,
+    request_id: String,
+    session_id: &'a str,
+    command: &'a str,
+    profile: Option<&'a str>,
+    reason: &'static str,
+}
+
+/// Ask the reviewer whether to restart the running command with the
+/// updated profile. Waits until answered or `cancelled()`. Returns true for
+/// a granting answer; anything else, including an error, means no restart.
+pub(crate) fn offer_restart(
+    webhook: &crate::approval_runtime::ReviewWebhook,
+    session_id: Option<&str>,
+    command: &[std::ffi::OsString],
+    profile: Option<&str>,
+    cancelled: impl Fn() -> bool,
+) -> bool {
+    #[derive(serde::Deserialize)]
+    struct Answer {
+        decision: String,
+    }
+    let Some(cmd_name) = offer_command_name(command) else {
+        return false;
+    };
+    let Ok(body) = serde_json::to_vec(&RestartOfferEnvelope {
+        backend: webhook.name(),
+        request: RestartOfferRequest {
+            capability_type: RESTART_OFFER_CAPABILITY_TYPE,
+            request_id: uuid::Uuid::now_v7().to_string(),
+            session_id: session_id.unwrap_or(""),
+            command: &cmd_name,
+            profile,
+            reason: "the profile changed since the command started; restart to apply it",
+        },
+    }) else {
+        return false;
+    };
+    match webhook.post_cancellable(body, cancelled) {
+        Ok(reply) => serde_json::from_str::<Answer>(&reply).is_ok_and(|answer| {
+            parse_review_choice(&answer.decision) == Some(ReviewChoice::Grant)
+                || answer.decision.eq_ignore_ascii_case("restart")
+        }),
+        Err(e) => {
+            tracing::info!("restart offer ended without a restart: {e}");
+            false
+        }
+    }
+}
+
 /// Identity of a review item across batches: what it would save, and where.
 fn review_key(item: &DenialItem) -> String {
     match item {
@@ -682,13 +744,20 @@ pub(crate) fn review_via_webhook(
     .map_err(|e| NonoError::LearnError(format!("failed to encode denied-paths review: {e}")))?;
 
     say(&format!(
-        "[nono] Sent {} denied item{} to approval backend '{}' for review (waiting up to {}s)...",
+        "[nono] Sent {} denied item{} to approval backend '{}' for review; waiting for an answer{}...",
         items.len(),
         if items.len() == 1 { "" } else { "s" },
         webhook.name(),
-        webhook.timeout().as_secs()
+        if offer.live { "" } else { " (Ctrl-C skips it)" }
     ));
-    let reply = webhook.post(&body)?;
+    let reply = match webhook.post_cancellable(body, crate::exec_strategy::post_exit_interrupted) {
+        Ok(reply) => reply,
+        Err(NonoError::Cancelled(_)) => {
+            say("[nono] Review skipped; no profile changes.");
+            return Ok(());
+        }
+        Err(e) => return Err(e),
+    };
     let response: ReviewResponse = serde_json::from_str(&reply).map_err(|e| {
         NonoError::LearnError(format!(
             "review webhook '{}' returned invalid JSON: {e}",
@@ -739,6 +808,9 @@ pub(crate) fn review_via_webhook(
         offer.compared_profile,
     )?;
     write_profile(&prepared)?;
+    if !patch_is_suppression_only(&combined_patch) {
+        crate::restart::note_profile_updated();
+    }
     if offer.live {
         tracing::info!(
             "[nono] Review saved to {}; it applies from the next run",

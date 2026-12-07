@@ -477,6 +477,7 @@ pub fn execute_direct(config: &ExecConfig<'_>) -> Result<()> {
         DETACHED_LAUNCH_ENV,
         DETACHED_SESSION_ID_ENV,
         DETACHED_CWD_PROMPT_RESPONSE_ENV,
+        crate::restart::RESTART_ENV_VARS[0],
     ];
 
     // `host_pwd` was resolved pre-sandbox; only the syscall-free policy gate is left
@@ -773,6 +774,7 @@ pub fn execute_supervised<F: FnMut(i32) -> bool>(
         DETACHED_LAUNCH_ENV,
         DETACHED_SESSION_ID_ENV,
         DETACHED_CWD_PROMPT_RESPONSE_ENV,
+        crate::restart::RESTART_ENV_VARS[0],
     ];
 
     let child_pwd = config.child_pwd.filter(|_| {
@@ -1727,6 +1729,10 @@ pub fn execute_supervised<F: FnMut(i32) -> bool>(
                 None
             };
 
+            // Set once the command has been reaped; the live review's restart
+            // never signals the pid after that.
+            let child_done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+
             // With a review webhook, denials are reviewed while the command
             // runs instead of only after it exits.
             #[cfg(target_os = "macos")]
@@ -1741,6 +1747,8 @@ pub fn execute_supervised<F: FnMut(i32) -> bool>(
                         ignored_denial_paths: config.ignored_denial_paths.to_vec(),
                         suppressed_operations: config.suppressed_system_service_operations.to_vec(),
                         session_id: supervisor.map(|s| s.session_id.to_string()),
+                        child_pid: child.as_raw(),
+                        child_done: std::sync::Arc::clone(&child_done),
                     })
                 }
                 _ => None,
@@ -1821,6 +1829,11 @@ pub fn execute_supervised<F: FnMut(i32) -> bool>(
                 };
 
             drop(relay_registration);
+            // The command is reaped: nothing may signal its pid any more, and
+            // from here on Ctrl-C cancels nono's own post-exit waits instead of
+            // going to a dead process.
+            child_done.store(true, std::sync::atomic::Ordering::SeqCst);
+            clear_signal_forwarding_target();
 
             // Close the attach listener immediately so no new attach
             // connections can sneak in during teardown.  Without this,
@@ -1979,6 +1992,7 @@ pub fn execute_supervised<F: FnMut(i32) -> bool>(
 
             let should_print_diagnostics = !killed_by_timeout
                 && !specialized_diagnostic
+                && !crate::restart::requested()
                 && should_print_diagnostic_footer(
                     config.no_diagnostics,
                     exit_code,
@@ -2093,7 +2107,12 @@ pub fn execute_supervised<F: FnMut(i32) -> bool>(
                 }
             }
 
-            let reported_exit_code = if !specialized_diagnostic
+            // A restart the reviewer asked for skips the exit review: the new
+            // session reviews whatever is still denied.
+            let restarting = crate::restart::requested();
+            let reported_exit_code = if restarting {
+                exit_code
+            } else if !specialized_diagnostic
                 && should_offer_profile_save(
                     config.no_diagnostics,
                     exit_code,
@@ -2107,7 +2126,8 @@ pub fn execute_supervised<F: FnMut(i32) -> bool>(
                     && (!port_denials.is_empty()
                         || visible_sandbox_violations.iter().any(|violation| {
                             crate::profile_save_runtime::blocked_local_port(violation).is_some()
-                        }))) {
+                        })))
+            {
                 // Clear the forwarding target before prompting. The child is
                 // already dead; keeping CHILD_PID set would cause forward_signal
                 // to send Ctrl-C to the dead PID, swallowing it silently.
@@ -2135,6 +2155,22 @@ pub fn execute_supervised<F: FnMut(i32) -> bool>(
             } else {
                 exit_code
             };
+
+            // The command failed on its own after a review saved new grants:
+            // run it again with them, within the automatic-restart budget.
+            if !restarting
+                && !killed_by_timeout
+                && !crate::exec_strategy::post_exit_interrupted()
+                && crate::restart::should_auto_restart(exit_code)
+            {
+                print_terminal_safe_stderr(&format!(
+                    "[nono] The command failed and the profile changed during the session; restarting ({} of {} automatic restarts).",
+                    crate::restart::auto_restarts_used() + 1,
+                    crate::restart::MAX_AUTO_RESTARTS
+                ));
+                crate::restart::count_auto_restart();
+                crate::restart::request();
+            }
 
             Ok(reported_exit_code)
         }
@@ -2745,6 +2781,18 @@ extern "C" fn forward_signal(sig: libc::c_int) {
                 libc::kill(child_raw, sig);
             }
         }
+    } else if sig == libc::SIGINT
+        && !POST_EXIT_INTERRUPTED.swap(true, std::sync::atomic::Ordering::SeqCst)
+    {
+        // No child any more (nono is finishing: waiting for a review answer,
+        // collecting logs). The first Ctrl-C cancels those waits so nono
+        // finishes cleanly; a second one quits at once (branch below).
+        const MESSAGE: &[u8] =
+            b"\r\n[nono] Cancelling; finishing up. Press Ctrl-C again to quit now.\r\n";
+        // SAFETY: write(2) is async-signal-safe; the buffer is static.
+        unsafe {
+            libc::write(libc::STDERR_FILENO, MESSAGE.as_ptr().cast(), MESSAGE.len());
+        }
     } else if matches!(
         sig,
         libc::SIGINT | libc::SIGTERM | libc::SIGHUP | libc::SIGQUIT
@@ -2760,6 +2808,16 @@ extern "C" fn forward_signal(sig: libc::c_int) {
             libc::raise(sig);
         }
     }
+}
+
+/// Set by the first Ctrl-C after the command exited.
+static POST_EXIT_INTERRUPTED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// True once the user pressed Ctrl-C after the command exited: post-exit
+/// waits (review answers) stop and nono finishes.
+pub(crate) fn post_exit_interrupted() -> bool {
+    POST_EXIT_INTERRUPTED.load(std::sync::atomic::Ordering::SeqCst)
 }
 
 fn clear_signal_forwarding_target() {

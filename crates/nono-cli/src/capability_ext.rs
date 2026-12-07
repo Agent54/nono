@@ -582,6 +582,88 @@ pub trait CapabilitySetExt {
     fn from_profile(profile: &Profile, workdir: &Path, args: &SandboxArgs) -> Result<PreparedCaps>;
 }
 
+/// `filesystem.list`: let the sandbox list or watch these directories (open
+/// them and read their entries) without access to anything inside. macOS
+/// only; Landlock cannot grant a directory without its subtree, so on Linux
+/// the entries are skipped with a warning (no access is granted).
+///
+/// A directory under a denied path is refused: the allow rule would come
+/// after the deny and win under Seatbelt's last-match semantics.
+fn add_list_only_dirs(
+    caps: &mut CapabilitySet,
+    entries: &[String],
+    workdir: &Path,
+    deny_paths: &[PathBuf],
+) -> Result<()> {
+    for entry in entries {
+        let path = expand_path(entry, workdir)?;
+        let Ok(canonical) = path.canonicalize() else {
+            warn!(
+                "filesystem.list: skipping missing directory {}",
+                path.display()
+            );
+            continue;
+        };
+        if !canonical.is_dir() {
+            return Err(NonoError::ConfigParse(format!(
+                "filesystem.list entry {} is not a directory",
+                canonical.display()
+            )));
+        }
+        validate_requested_dir(
+            &canonical,
+            "filesystem.list",
+            &ProtectedRoots::from_defaults()?,
+            false,
+        )?;
+        if let Some(deny) = deny_paths
+            .iter()
+            .find(|deny| canonical.starts_with(deny) || path.starts_with(deny))
+        {
+            return Err(NonoError::ConfigParse(format!(
+                "filesystem.list entry {} is inside denied path {}",
+                canonical.display(),
+                deny.display()
+            )));
+        }
+        if cfg!(not(target_os = "macos")) {
+            warn!(
+                "filesystem.list is macOS-only; {} is not granted on this platform",
+                canonical.display()
+            );
+            continue;
+        }
+        let mut targets = vec![canonical.clone()];
+        if path != canonical {
+            targets.push(path.clone());
+        }
+        for target in targets {
+            let target_str = policy::path_to_utf8(&target)?;
+            let escaped = policy::escape_seatbelt_path(target_str)?;
+            caps.add_platform_rule(format!(
+                "(allow file-read-data file-read-metadata (literal \"{escaped}\"))"
+            ))?;
+            // Names, sizes and times of direct children (what a listing or a
+            // watcher reports), never their contents.
+            let regex = policy::escape_seatbelt_regex_path(target_str)?;
+            caps.add_platform_rule(format!(
+                "(allow file-read-metadata (regex #\"^{regex}/[^/]+$\"))"
+            ))?;
+            // Each ancestor must be stat-able to reach the directory.
+            for ancestor in target.ancestors().skip(1) {
+                if ancestor.as_os_str() == "/" {
+                    break;
+                }
+                let escaped = policy::escape_seatbelt_path(policy::path_to_utf8(ancestor)?)?;
+                caps.add_platform_rule(format!(
+                    "(allow file-read-metadata (literal \"{escaped}\"))"
+                ))?;
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Grant `--allow-create` directories read+write, creating any that do not
 /// exist yet. Each path passes the same protected-path checks as `--allow`
 /// before anything is created; a dry run creates nothing.
@@ -1081,6 +1163,13 @@ impl CapabilitySetExt for CapabilitySet {
         for cmd in &profile.commands.deny {
             caps.add_blocked_command(cmd);
         }
+
+        add_list_only_dirs(
+            &mut caps,
+            &profile.filesystem.list,
+            workdir,
+            &resolved.deny_paths,
+        )?;
 
         // Only block is written here — proxy mode is set by start_proxy_runtime
         // once the proxy has a real port.

@@ -1020,8 +1020,13 @@ pub(crate) struct ReviewWebhook {
     http: ureq::Agent,
 }
 
-/// Default time a reviewer gets to answer a denied-paths review.
-const REVIEW_WEBHOOK_DEFAULT_TIMEOUT: Duration = Duration::from_secs(300);
+/// How long a review or restart offer waits for an answer. These never hold
+/// up a sandboxed action, so they wait for the person (the backend's
+/// `timeout_secs` is for approvals); a wait nono itself is blocked on can be
+/// cancelled with Ctrl-C.
+const REVIEW_WEBHOOK_WAIT: Duration = Duration::from_secs(24 * 60 * 60);
+/// How often a cancellable review wait checks whether it was cancelled.
+const REVIEW_CANCEL_POLL: Duration = Duration::from_millis(100);
 
 impl ReviewWebhook {
     /// Find the webhook that should receive a review for backend `name`.
@@ -1070,10 +1075,7 @@ impl ReviewWebhook {
         let target = parse_webhook_target(&url).map_err(|reason| {
             NonoError::ConfigParse(format!("approval backend '{name}' {reason}"))
         })?;
-        let timeout = config
-            .timeout_secs
-            .map(Duration::from_secs)
-            .unwrap_or(REVIEW_WEBHOOK_DEFAULT_TIMEOUT);
+        let timeout = REVIEW_WEBHOOK_WAIT;
         let (http, url) = agent_for_target(target, timeout)?;
         Ok(Self {
             name: name.to_string(),
@@ -1087,8 +1089,41 @@ impl ReviewWebhook {
         &self.name
     }
 
-    pub(crate) fn timeout(&self) -> Duration {
-        self.timeout
+    /// POST `body` and return the response body, giving up as soon as
+    /// `cancelled()` returns true. The request then keeps running on its own
+    /// thread until the process exits, when the connection closes and the
+    /// backend sees it abandoned.
+    pub(crate) fn post_cancellable(
+        &self,
+        body: Vec<u8>,
+        cancelled: impl Fn() -> bool,
+    ) -> Result<String> {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let webhook = self.clone();
+        std::thread::Builder::new()
+            .name("nono-review-webhook".to_string())
+            .spawn(move || {
+                let _ = tx.send(webhook.post(&body));
+            })
+            .map_err(|e| NonoError::SandboxInit(format!("review webhook thread: {e}")))?;
+        loop {
+            match rx.recv_timeout(REVIEW_CANCEL_POLL) {
+                Ok(result) => return result,
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) if cancelled() => {
+                    return Err(NonoError::Cancelled(format!(
+                        "review on '{}' cancelled",
+                        self.name
+                    )));
+                }
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                    return Err(NonoError::SandboxInit(format!(
+                        "review webhook '{}' stopped without an answer",
+                        self.name
+                    )));
+                }
+            }
+        }
     }
 
     /// POST `body` and return the response body. A non-2xx status is an

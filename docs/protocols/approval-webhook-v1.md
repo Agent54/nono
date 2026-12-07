@@ -337,6 +337,11 @@ and an `all` chain cannot take the review. `timeout_secs` defaults to 300.
 }
 ```
 
+A review waits for an answer without a time limit; it never holds up a
+sandboxed action, so the backend's `timeout_secs` (meant for approvals) does
+not apply. When nono is waiting on one after the command exited, the first
+Ctrl-C skips it (nothing is saved) and a second Ctrl-C quits at once.
+
 On macOS the review also runs while the command is still in the foreground:
 about two seconds after new denials stop arriving, the new items are sent as
 one review with `"live": true`. Grants are saved to the profile right away and

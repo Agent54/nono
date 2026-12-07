@@ -214,6 +214,7 @@ pub(crate) fn execute_sandboxed(plan: LaunchPlan) -> Result<()> {
     let network = &flags.network;
     let proxy = network.proxy_options();
     let session = &flags.session;
+    let detached_start = session.detached_start;
     let tool_sandbox_active = flags
         .command_policies
         .as_ref()
@@ -931,6 +932,13 @@ pub(crate) fn execute_sandboxed(plan: LaunchPlan) -> Result<()> {
             drop(proxy_handle);
             drop(scoped_proxy_handles);
             crate::tool_sandbox::log_main_total();
+            // The session is fully finalized; a restart starts a new one
+            // that loads the updated profile. A detached session would
+            // detach again, so it just exits.
+            if crate::restart::requested() && !detached_start {
+                let err = crate::restart::exec_self();
+                crate::output::print_warning(&format!("restart failed: {err}"));
+            }
             std::process::exit(exit_code);
         }
     }

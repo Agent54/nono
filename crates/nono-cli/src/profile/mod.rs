@@ -202,6 +202,15 @@ pub struct FilesystemConfig {
     /// paths the user has decided not to grant.
     #[serde(default, deserialize_with = "deserialize_conditional_path_vec")]
     pub suppress_save_prompt: Vec<String>,
+    /// Directories whose entries may be listed or watched, without access to
+    /// anything inside them (macOS only; ignored with a warning on Linux,
+    /// where Landlock cannot grant a directory without its contents).
+    #[serde(
+        default,
+        deserialize_with = "deserialize_conditional_path_vec",
+        skip_serializing_if = "Vec::is_empty"
+    )]
+    pub list: Vec<String>,
 }
 
 /// Group composition — include/exclude pair for policy groups.
@@ -4424,6 +4433,7 @@ fn merge_profiles(base: Profile, child: Profile) -> Profile {
                 &base.filesystem.suppress_save_prompt,
                 &child.filesystem.suppress_save_prompt,
             ),
+            list: dedup_append(&base.filesystem.list, &child.filesystem.list),
         },
         network: NetworkConfig {
             block: base.network.block || child.network.block,
@@ -7848,6 +7858,7 @@ mod tests {
                 deny: vec!["/base/policy-deny".to_string()],
                 bypass_protection: vec!["/base/override-deny".to_string()],
                 suppress_save_prompt: vec!["/base/no-prompt".to_string()],
+                list: vec![],
             },
             network: NetworkConfig {
                 block: false,
@@ -7944,6 +7955,7 @@ mod tests {
                 deny: vec!["/child/policy-deny".to_string()],
                 bypass_protection: vec!["/child/override-deny".to_string()],
                 suppress_save_prompt: vec!["/child/no-prompt".to_string()],
+                list: vec![],
             },
             network: NetworkConfig {
                 block: false,

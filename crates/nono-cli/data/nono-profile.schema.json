@@ -894,6 +894,11 @@
           "type": "array",
           "items": { "$ref": "#/$defs/ConditionalPath" },
           "description": "Paths whose runtime denials should not be offered in the save-profile prompt. Does not grant access, remove deny rules, or hide diagnostic output."
+        },
+        "list": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/ConditionalPath" },
+          "description": "macOS only. Directories whose entries may be listed or watched (names, sizes, times of direct children) without reading any file or descending into subdirectories. A directory inside a denied path is rejected. Ignored with a warning on Linux, where Landlock cannot grant a directory without its contents."
         }
       }
     },

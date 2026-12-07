@@ -1040,12 +1040,14 @@ impl PtyProxy {
                 self.approval_view.dismiss();
                 self.hide_approval_view();
             } else {
-                // Keep detach and signal controls available; other keystrokes
-                // belong to this view and must never answer an agent prompt.
+                // Keep detach, signal and end-of-input controls (Ctrl-C,
+                // Ctrl-\, Ctrl-D) available so the command can always be
+                // stopped; other keystrokes belong to this view and must
+                // never answer an agent prompt.
                 let controls: Vec<u8> = self
                     .filter_client_input(&buf[..n])
                     .into_iter()
-                    .filter(|byte| matches!(*byte, 3 | 28))
+                    .filter(|byte| matches!(*byte, 3 | 4 | 28))
                     .collect();
                 if !controls.is_empty() {
                     let _ = write_all_fd(self.master.as_raw_fd(), &controls);

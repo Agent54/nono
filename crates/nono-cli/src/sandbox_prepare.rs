@@ -2118,10 +2118,13 @@ pub(crate) fn prepare_sandbox(args: &SandboxArgs, silent: bool) -> Result<Prepar
             rollback_exclude_patterns: profile_rollback_patterns,
             rollback_exclude_globs: profile_rollback_globs,
             session_recording: profile_session_recording,
+            // The view captures the keyboard while a backend decides; with
+            // backend-only prompts the backend's own UI shows the request, so
+            // it is off unless the profile asks for it.
             show_approval_view: loaded_profile
                 .as_ref()
                 .and_then(|profile| profile.show_approval_view)
-                .unwrap_or(true),
+                .unwrap_or(!crate::prompt_mode::backend_only()),
             review_backend: loaded_profile
                 .as_ref()
                 .and_then(|profile| profile.diagnostics.review_backend.clone()),

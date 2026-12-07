@@ -1043,6 +1043,7 @@ fn test_schema_filesystem_config_matches_rust_model() {
             "deny",
             "bypass_protection",
             "suppress_save_prompt",
+            "list",
         ],
     );
 }
