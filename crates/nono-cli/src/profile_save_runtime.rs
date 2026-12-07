@@ -591,6 +591,14 @@ fn build_review_patch(offer: &ProfileSaveOffer<'_>) -> Result<Option<profile::Pr
         .port_denials
         .iter()
         .copied()
+        .chain(
+            offer
+                .sandbox_violations
+                .iter()
+                .filter_map(blocked_local_port),
+        )
+        .collect::<BTreeSet<u16>>()
+        .into_iter()
         .filter(|port| !offer.caps.localhost_ports().contains(port))
         .collect();
     let port_patch = (!ports.is_empty()).then(|| {
@@ -2452,6 +2460,29 @@ pub(crate) fn merge_profile_patch(profile: &mut profile::Profile, patch: &profil
     }
 }
 
+/// The local port of a Seatbelt `network-outbound` / `network-bind` denial
+/// whose target is a loopback or wildcard address (`remote:*:1234`,
+/// `localhost:11434`), or `None` for any other violation.
+pub(crate) fn blocked_local_port(violation: &SandboxViolation) -> Option<u16> {
+    if !(violation.operation.starts_with("network-outbound")
+        || violation.operation.starts_with("network-bind"))
+    {
+        return None;
+    }
+    let target = violation.target.as_deref()?.trim();
+    let target = target
+        .strip_prefix("remote:")
+        .or_else(|| target.strip_prefix("local:"))
+        .unwrap_or(target);
+    let target = target.strip_prefix("tcp:").unwrap_or(target);
+    let (host, port) = target.rsplit_once(':')?;
+    let host = host.trim_start_matches('[').trim_end_matches(']');
+    if !matches!(host, "*" | "localhost" | "127.0.0.1" | "::1") {
+        return None;
+    }
+    port.parse::<u16>().ok().filter(|port| *port != 0)
+}
+
 /// Localhost ports the command reported as refused (`connect EPERM
 /// 127.0.0.1:4096`, `listen EPERM ... :3000`). macOS does not log these
 /// denials, so the command's own output is the only source.
@@ -2582,6 +2613,38 @@ mod tests {
             fetch failed: getaddrinfo ENOTFOUND example.com:443\n\
             connected to 127.0.0.1:5000\n";
         assert_eq!(localhost_port_denials(output), vec![3000, 4096, 8080]);
+    }
+
+    #[test]
+    fn blocked_local_port_reads_seatbelt_network_targets() {
+        let violation = |operation: &str, target: &str| SandboxViolation {
+            operation: operation.to_string(),
+            target: Some(target.to_string()),
+        };
+        assert_eq!(
+            blocked_local_port(&violation("network-outbound", "remote:*:1234")),
+            Some(1234)
+        );
+        assert_eq!(
+            blocked_local_port(&violation("network-outbound", "localhost:11434")),
+            Some(11434)
+        );
+        assert_eq!(
+            blocked_local_port(&violation("network-bind", "local:*:8000")),
+            Some(8000)
+        );
+        assert_eq!(
+            blocked_local_port(&violation("network-outbound", "remote:203.0.113.5:443")),
+            None
+        );
+        assert_eq!(
+            blocked_local_port(&violation("network-outbound", "/private/var/run/sock")),
+            None
+        );
+        assert_eq!(
+            blocked_local_port(&violation("file-read-data", "remote:*:1234")),
+            None
+        );
     }
 
     #[test]

@@ -577,6 +577,26 @@ mod inherit_session_fs_tests {
     }
 
     #[test]
+    fn guide_example_for_per_subcommand_approval_parses() {
+        let json = r#"{
+            "executable": "/opt/homebrew/bin/pnpm",
+            "sandbox": { "inherit": "session", "network": { "allow_all": true } },
+            "intercept": [
+                { "args": ["install"], "action": { "type": "approve" },
+                  "sandbox": { "inherit": "session", "fs_write": ["~/Library/pnpm/store"],
+                               "network": { "allow_domain": ["registry.npmjs.org"] } } }
+            ]
+        }"#;
+        let config: crate::command_policy::CommandPolicyConfig =
+            serde_json::from_str(json).expect("guide example parses");
+        assert_eq!(
+            config.sandbox.as_ref().and_then(|s| s.inherit),
+            Some(CommandSandboxInherit::Session)
+        );
+        assert_eq!(config.intercept.len(), 1);
+    }
+
+    #[test]
     fn copies_session_grants_and_file_rules_only_when_asked() {
         let dir = tempfile::tempdir().expect("tempdir");
         let outer = session_caps(dir.path());

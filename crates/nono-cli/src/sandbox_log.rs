@@ -544,9 +544,11 @@ fn collect_historical_violations(
         // here because even with pid/name filtering they're noisier and less
         // actionable than file denials.
         // `forbidden-exec-sugid` is kept: a refused setuid exec otherwise
-        // leaves only a bare EPERM with no denied path to explain it.
+        // leaves only a bare EPERM with no denied path to explain it. Refused
+        // local ports are kept so they can be offered as open_port grants.
         if !violation.operation.starts_with("file-")
             && violation.operation != "forbidden-exec-sugid"
+            && !violation.operation.starts_with("network-")
         {
             continue;
         }

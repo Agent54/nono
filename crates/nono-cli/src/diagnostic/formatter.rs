@@ -1421,8 +1421,18 @@ impl<'a> DiagnosticFormatter<'a> {
             );
 
             if !system_service_diagnostics.is_empty() {
+                let has_ports = system_service_diagnostics.iter().any(|diagnostic| {
+                    sandbox_violation_owned_from_diagnostic(diagnostic)
+                        .as_ref()
+                        .and_then(crate::profile_save_runtime::blocked_local_port)
+                        .is_some()
+                });
                 lines.push("[nono]".to_string());
-                lines.push("[nono] Also blocked (system services):".to_string());
+                lines.push(if has_ports {
+                    "[nono] Also blocked (system services and local ports):".to_string()
+                } else {
+                    "[nono] Also blocked (system services):".to_string()
+                });
                 self.format_system_service_diagnostics(&mut lines, &system_service_diagnostics);
                 lines.push("[nono]".to_string());
                 self.format_system_service_guidance(&mut lines, &system_service_diagnostics);
@@ -2750,6 +2760,13 @@ fn is_keychain_violation(violation: &SandboxViolation) -> bool {
 /// Format non-filesystem violations with human-readable service descriptions.
 fn format_non_fs_violations(lines: &mut Vec<String>, violations: &[&SandboxViolation]) {
     for v in violations {
+        if let Some(port) = crate::profile_save_runtime::blocked_local_port(v) {
+            lines.push(format!(
+                "[nono]   local port {port} refused ({}) — the profile does not open it",
+                v.operation
+            ));
+            continue;
+        }
         let desc = system_service_diagnostic_for(v).map(|diagnostic| diagnostic.description);
         match (&v.target, desc) {
             (Some(target), Some(description)) => {
@@ -2808,6 +2825,27 @@ fn format_non_fs_guidance(lines: &mut Vec<String>, violations: &[&SandboxViolati
             "[nono]   \"unsafe_macos_seatbelt_rules\": [\"(allow user-preference-read)\"]"
                 .to_string(),
         );
+    }
+
+    let mut ports: Vec<u16> = violations
+        .iter()
+        .filter_map(|violation| crate::profile_save_runtime::blocked_local_port(violation))
+        .collect();
+    ports.sort_unstable();
+    ports.dedup();
+    if !ports.is_empty() {
+        let list = ports
+            .iter()
+            .map(u16::to_string)
+            .collect::<Vec<_>>()
+            .join(", ");
+        lines.push(
+            "[nono] Local connections do not go through nono's proxy; only ports the profile opens are reachable."
+                .to_string(),
+        );
+        lines.push(format!(
+            "[nono] To allow them: \"network\": {{ \"open_port\": [{list}] }}, or --open-port for each."
+        ));
     }
 
     if has_guidance(SystemServiceGuidance::SetuidExec) {

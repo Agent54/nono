@@ -2102,8 +2102,12 @@ pub fn execute_supervised<F: FnMut(i32) -> bool>(
                     &visible_sandbox_violations,
                     &url_denials,
                 )
-                || (!specialized_diagnostic && !config.no_diagnostics && !port_denials.is_empty())
-            {
+                || (!specialized_diagnostic
+                    && !config.no_diagnostics
+                    && (!port_denials.is_empty()
+                        || visible_sandbox_violations.iter().any(|violation| {
+                            crate::profile_save_runtime::blocked_local_port(violation).is_some()
+                        }))) {
                 // Clear the forwarding target before prompting. The child is
                 // already dead; keeping CHILD_PID set would cause forward_signal
                 // to send Ctrl-C to the dead PID, swallowing it silently.
