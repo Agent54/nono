@@ -351,12 +351,48 @@ pub fn scrub_argv_with_policy(args: &[String], policy: &ScrubPolicy) -> Vec<Stri
                 scrubbed.push(format!("{name}={}", scrub_header_arg(value, policy)));
                 continue;
             }
+
+            // `env NAME=value cmd` style assignments.
+            if is_env_assignment_name(name)
+                && (policy.is_sensitive_env_var(name) || looks_like_secret_env_name(name))
+            {
+                scrubbed.push(format!("{name}={REDACTED}"));
+                continue;
+            }
         }
 
         scrubbed.push(scrub_value_with_policy(arg, policy).into_owned());
     }
 
     scrubbed
+}
+
+/// True for a POSIX environment variable name (`[A-Za-z_][A-Za-z0-9_]*`).
+fn is_env_assignment_name(name: &str) -> bool {
+    let mut bytes = name.bytes();
+    bytes
+        .next()
+        .is_some_and(|b| b.is_ascii_alphabetic() || b == b'_')
+        && bytes.all(|b| b.is_ascii_alphanumeric() || b == b'_')
+}
+
+/// Name parts that mark an environment variable as secret-bearing.
+const SECRET_ENV_NAME_PARTS: &[&str] = &[
+    "PASSWORD",
+    "PASSWD",
+    "SECRET",
+    "TOKEN",
+    "API_KEY",
+    "APIKEY",
+    "PRIVATE_KEY",
+    "CREDENTIAL",
+];
+
+fn looks_like_secret_env_name(name: &str) -> bool {
+    let upper = name.to_ascii_uppercase();
+    SECRET_ENV_NAME_PARTS
+        .iter()
+        .any(|part| upper.contains(part))
 }
 
 /// Redact an HTTP header value when its name is sensitive.
@@ -559,6 +595,31 @@ fn set_difference(left: &BTreeSet<String>, right: &BTreeSet<String>) -> Vec<Stri
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn scrub_argv_redacts_secret_env_assignments() {
+        let args: Vec<String> = [
+            "env",
+            "OPENCODE_SERVER_PASSWORD=hunter2",
+            "GITHUB_TOKEN=ghp_x",
+            "XDG_DATA_HOME=/home/me/data",
+            "my_api_key=abc",
+            "opencode",
+        ]
+        .map(String::from)
+        .to_vec();
+        assert_eq!(
+            scrub_argv(&args),
+            vec![
+                "env",
+                "OPENCODE_SERVER_PASSWORD=[REDACTED]",
+                "GITHUB_TOKEN=[REDACTED]",
+                "XDG_DATA_HOME=/home/me/data",
+                "my_api_key=[REDACTED]",
+                "opencode",
+            ]
+        );
+    }
 
     #[test]
     fn scrub_value_leaves_safe_strings_unchanged() {

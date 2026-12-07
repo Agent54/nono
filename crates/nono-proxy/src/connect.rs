@@ -28,6 +28,8 @@ use zeroize::Zeroizing;
 
 /// Timeout for upstream TCP connect.
 const UPSTREAM_CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
+/// Per-address connect timeout while more resolved addresses remain to try.
+const FALLBACK_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Grace added on top of a backend's own configured timeout when sizing the
 /// backstop deadline, so the backstop never preempts a legitimately-configured
@@ -249,7 +251,7 @@ pub async fn handle_connect(
 
     // Resolve the set of vetted upstream addresses, consulting the approval
     // backend on a plain allowlist miss. See `authorize_host`.
-    let (resolved, approved_backend) = match authorize_host(
+    let (resolved, approved_backend, dns_error) = match authorize_host(
         audit::ProxyMode::Connect,
         &host,
         port,
@@ -263,7 +265,8 @@ pub async fn handle_connect(
         HostAuthorization::Authorized {
             addrs,
             approval_backend,
-        } => (addrs, approval_backend),
+            dns_error,
+        } => (addrs, approval_backend, dns_error),
         HostAuthorization::Denied { reason } => {
             send_response(stream, 403, &format!("Forbidden: {}", reason)).await?;
             return Err(ProxyError::HostDenied { host, reason });
@@ -276,7 +279,8 @@ pub async fn handle_connect(
     // for an interactively approved host).
     let resolved = &resolved;
     if resolved.is_empty() {
-        let reason = "DNS resolution returned no addresses".to_string();
+        let reason =
+            dns_error.unwrap_or_else(|| "DNS resolution returned no addresses".to_string());
         // Discard the write result so a client-side hangup during the 502
         // doesn't shadow the more descriptive UpstreamConnect error below.
         // The audit entry is recorded inside write_upstream_failure before
@@ -348,6 +352,8 @@ pub(crate) enum HostAuthorization {
     Authorized {
         addrs: Vec<SocketAddr>,
         approval_backend: Option<String>,
+        /// Why DNS gave no addresses, when `addrs` is empty because of it.
+        dns_error: Option<String>,
     },
     /// The host is denied and the denial is already audited. The caller writes
     /// its own 403 carrying `reason`.
@@ -379,13 +385,19 @@ pub(crate) async fn authorize_host(
         return Ok(HostAuthorization::Authorized {
             addrs: check.resolved_addrs,
             approval_backend: None,
+            dns_error: check.dns_error,
         });
     }
 
     match maybe_approve_host(host, port, &check.result, network_approval, filter).await? {
-        ApprovalOutcome::Approved { addrs, backend } => Ok(HostAuthorization::Authorized {
+        ApprovalOutcome::Approved {
+            addrs,
+            backend,
+            dns_error,
+        } => Ok(HostAuthorization::Authorized {
             addrs,
             approval_backend: Some(backend),
+            dns_error,
         }),
         ApprovalOutcome::Denied { backend, reason } => {
             // The operator (or a cached session decision / backend) refused
@@ -439,6 +451,7 @@ enum ApprovalOutcome {
     Approved {
         addrs: Vec<SocketAddr>,
         backend: String,
+        dns_error: Option<String>,
     },
     /// Refused by the operator (interactive or cached), by the backend, on
     /// timeout/error (fail secure), or because the approved host resolved to an
@@ -625,7 +638,11 @@ async fn outcome_from_allow(
         });
     }
     match resolve_approved(filter, host, port).await? {
-        Some(addrs) => Ok(ApprovalOutcome::Approved { addrs, backend }),
+        Some((addrs, dns_error)) => Ok(ApprovalOutcome::Approved {
+            addrs,
+            backend,
+            dns_error,
+        }),
         None => {
             warn!("network approval: {host}:{port} approved but blocked by SSRF guard");
             Ok(ApprovalOutcome::Denied {
@@ -649,10 +666,10 @@ async fn resolve_approved(
     filter: &ProxyFilter,
     host: &str,
     port: u16,
-) -> Result<Option<Vec<SocketAddr>>> {
+) -> Result<Option<(Vec<SocketAddr>, Option<String>)>> {
     let check = filter.resolve_approved_host(host, port).await?;
     if check.result.is_allowed() {
-        Ok(Some(check.resolved_addrs))
+        Ok(Some((check.resolved_addrs, check.dns_error)))
     } else {
         Ok(None)
     }
@@ -662,10 +679,17 @@ async fn resolve_approved(
 ///
 /// Tries each address in order until one succeeds. This connects to the
 /// IP directly (not re-resolving the hostname), preventing DNS rebinding.
-async fn connect_to_resolved(addrs: &[SocketAddr], host: &str) -> Result<TcpStream> {
+pub(crate) async fn connect_to_resolved(addrs: &[SocketAddr], host: &str) -> Result<TcpStream> {
     let mut last_err = None;
-    for addr in addrs {
-        match tokio::time::timeout(UPSTREAM_CONNECT_TIMEOUT, TcpStream::connect(addr)).await {
+    for (index, addr) in addrs.iter().enumerate() {
+        // An unreachable first address (often IPv6 without a route) must not
+        // hold the client for the full timeout before the next one is tried.
+        let timeout = if index + 1 < addrs.len() {
+            FALLBACK_CONNECT_TIMEOUT
+        } else {
+            UPSTREAM_CONNECT_TIMEOUT
+        };
+        match tokio::time::timeout(timeout, TcpStream::connect(addr)).await {
             Ok(Ok(stream)) => {
                 crate::upstream_socket::set_liveness(&stream);
                 return Ok(stream);

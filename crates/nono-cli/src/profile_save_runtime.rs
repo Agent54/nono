@@ -364,6 +364,9 @@ struct ReviewRequest<'a> {
     command: &'a str,
     /// Profile the grants will be written to when the reviewer names none.
     profile: Option<String>,
+    /// The command is still running. Grants are saved to the profile now and
+    /// apply from the next run; the running sandbox cannot be widened.
+    live: bool,
     items: Vec<ReviewItem>,
     choices: [&'static str; 3],
 }
@@ -622,16 +625,42 @@ fn build_review_patch(offer: &ProfileSaveOffer<'_>) -> Result<Option<profile::Pr
     })
 }
 
+/// Identity of a review item across batches: what it would save, and where.
+fn review_key(item: &DenialItem) -> String {
+    match item {
+        DenialItem::Fs { path, section, .. } => format!("{path}|{}", section_wire(*section).0),
+        DenialItem::Url { origin, kind, .. } => match kind {
+            UrlItemKind::Origin => format!("{origin}|open_urls.allow_origins"),
+            UrlItemKind::Localhost => "localhost|open_urls.allow_localhost".to_string(),
+        },
+    }
+}
+
 /// Send the denied-paths review to `webhook` and save what it grants, the
 /// same way the terminal screen does. Nothing is read from the terminal.
-fn review_via_webhook(
+///
+/// Items listed in `offer.already_reviewed` are skipped, and the ones sent
+/// are added once the backend has answered. In `offer.live` mode the
+/// command still owns the terminal, so progress goes to the log only.
+pub(crate) fn review_via_webhook(
     webhook: &crate::approval_runtime::ReviewWebhook,
     offer: &ProfileSaveOffer<'_>,
 ) -> Result<()> {
+    let say = |message: &str| {
+        if offer.live {
+            tracing::info!("{message}");
+        } else {
+            prompt_println(message);
+        }
+    };
     let Some(patch) = build_review_patch(offer)? else {
         return Ok(());
     };
     let mut items = extract_denial_items(&patch);
+    if let Some(reviewed) = offer.already_reviewed {
+        let reviewed = reviewed.lock().unwrap_or_else(|e| e.into_inner());
+        items.retain(|item| !reviewed.contains(&review_key(item)));
+    }
     if items.is_empty() {
         return Ok(());
     }
@@ -653,13 +682,14 @@ fn review_via_webhook(
             session_id: offer.session_id.unwrap_or(""),
             command: &cmd_name,
             profile: default_profile.clone(),
+            live: offer.live,
             items: review_items(&items),
             choices: ["grant", "deny", "suppress"],
         },
     })
     .map_err(|e| NonoError::LearnError(format!("failed to encode denied-paths review: {e}")))?;
 
-    prompt_println(&format!(
+    say(&format!(
         "[nono] Sent {} denied item{} to approval backend '{}' for review (waiting up to {}s)...",
         items.len(),
         if items.len() == 1 { "" } else { "s" },
@@ -673,12 +703,16 @@ fn review_via_webhook(
             webhook.name()
         ))
     })?;
+    if let Some(reviewed) = offer.already_reviewed {
+        let mut reviewed = reviewed.lock().unwrap_or_else(|e| e.into_inner());
+        reviewed.extend(items.iter().map(review_key));
+    }
     for warning in apply_review_response(&mut items, &response) {
-        prompt_println(&format!("[nono] Review: {warning}"));
+        say(&format!("[nono] Review: {warning}"));
     }
 
     let Some(combined_patch) = build_combined_patch_from_items(&items) else {
-        prompt_println("[nono] Review: nothing granted or suppressed; no profile changes.");
+        say("[nono] Review: nothing granted or suppressed; no profile changes.");
         return Ok(());
     };
 
@@ -691,7 +725,7 @@ fn review_via_webhook(
                 name.to_string()
             }
             Some(name) => {
-                prompt_println(&format!(
+                say(&format!(
                     "[nono] Review: profile name '{name}' is invalid or shadows a built-in; not saved."
                 ));
                 return Ok(());
@@ -699,9 +733,7 @@ fn review_via_webhook(
             None => match default_profile {
                 Some(name) => name,
                 None => {
-                    prompt_println(
-                        "[nono] Review: no profile name to save to; reply with profile_name.",
-                    );
+                    say("[nono] Review: no profile name to save to; reply with profile_name.");
                     return Ok(());
                 }
             },
@@ -715,6 +747,13 @@ fn review_via_webhook(
         offer.compared_profile,
     )?;
     write_profile(&prepared)?;
+    if offer.live {
+        tracing::info!(
+            "[nono] Review saved to {}; it applies from the next run",
+            prepared.profile_path.display()
+        );
+        return Ok(());
+    }
     print_profile_save(&prepared, offer.command);
     if !combined_patch.filesystem.suppress_save_prompt.is_empty() {
         print_suppression_save_note(&combined_patch);

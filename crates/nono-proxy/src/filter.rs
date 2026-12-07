@@ -20,6 +20,40 @@ pub struct CheckResult {
     pub result: FilterResult,
     /// DNS-resolved addresses (empty if denied or DNS failed)
     pub resolved_addrs: Vec<SocketAddr>,
+    /// Why DNS gave no addresses, when a lookup ran and failed.
+    pub dns_error: Option<String>,
+}
+
+/// Longest one DNS lookup may take. `getaddrinfo` can otherwise block for
+/// minutes when the host's resolver is unreachable, holding the client.
+const DNS_LOOKUP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(8);
+/// Pause before the single retry of a failed lookup (a resolver that just
+/// came back after sleep or a network change usually answers the retry).
+const DNS_RETRY_DELAY: std::time::Duration = std::time::Duration::from_millis(300);
+
+/// Resolve `host:port` with a bounded wait and one retry. Returns the
+/// addresses, or a reason that names the host and what went wrong.
+async fn bounded_lookup(host: &str, port: u16) -> std::result::Result<Vec<SocketAddr>, String> {
+    let mut last_error = String::new();
+    for attempt in 0..2 {
+        if attempt > 0 {
+            tokio::time::sleep(DNS_RETRY_DELAY).await;
+        }
+        match tokio::time::timeout(DNS_LOOKUP_TIMEOUT, lookup(host, port)).await {
+            Ok(Ok(addrs)) if !addrs.is_empty() => return Ok(addrs),
+            Ok(Ok(_)) => last_error = format!("DNS lookup for {host} returned no addresses"),
+            Ok(Err(e)) => last_error = format!("DNS lookup for {host} failed: {e}"),
+            Err(_) => {
+                last_error = format!(
+                    "DNS lookup for {host} timed out after {}s",
+                    DNS_LOOKUP_TIMEOUT.as_secs()
+                );
+            }
+        }
+        debug!("{last_error} (attempt {})", attempt + 1);
+    }
+    tracing::warn!("{last_error}");
+    Err(last_error)
 }
 
 /// Test-only DNS entries consulted before real resolution, so tests can point
@@ -108,15 +142,13 @@ impl ProxyFilter {
             return Ok(CheckResult {
                 result: pre_check,
                 resolved_addrs: Vec::new(),
+                dns_error: None,
             });
         }
 
-        let resolved: Vec<SocketAddr> = match lookup(host, port).await {
-            Ok(addrs) => addrs,
-            Err(e) => {
-                debug!("DNS resolution failed for {}: {}", host, e);
-                Vec::new()
-            }
+        let (resolved, dns_error) = match bounded_lookup(host, port).await {
+            Ok(addrs) => (addrs, None),
+            Err(reason) => (Vec::new(), Some(reason)),
         };
 
         let resolved_ips: Vec<IpAddr> = resolved.iter().map(|a| a.ip()).collect();
@@ -133,6 +165,7 @@ impl ProxyFilter {
         Ok(CheckResult {
             result,
             resolved_addrs: addrs,
+            dns_error,
         })
     }
 
@@ -158,16 +191,13 @@ impl ProxyFilter {
             return Ok(CheckResult {
                 result: deny,
                 resolved_addrs: Vec::new(),
+                dns_error: None,
             });
         }
 
-        let addr_str = format!("{}:{}", host, port);
-        let resolved: Vec<SocketAddr> = match tokio::net::lookup_host(&addr_str).await {
-            Ok(addrs) => addrs.collect(),
-            Err(e) => {
-                debug!("DNS resolution failed for {}: {}", host, e);
-                Vec::new()
-            }
+        let (resolved, dns_error) = match bounded_lookup(host, port).await {
+            Ok(addrs) => (addrs, None),
+            Err(reason) => (Vec::new(), Some(reason)),
         };
 
         let resolved_ips: Vec<IpAddr> = resolved.iter().map(|a| a.ip()).collect();
@@ -180,11 +210,13 @@ impl ProxyFilter {
             FilterResult::Allow | FilterResult::DenyNotAllowed { .. } => Ok(CheckResult {
                 result: FilterResult::Allow,
                 resolved_addrs: resolved,
+                dns_error,
             }),
             deny @ (FilterResult::DenyHost { .. } | FilterResult::DenyLinkLocal { .. }) => {
                 Ok(CheckResult {
                     result: deny,
                     resolved_addrs: Vec::new(),
+                    dns_error: None,
                 })
             }
         }
@@ -367,6 +399,19 @@ mod tests {
         let public_ip = vec![IpAddr::V4(Ipv4Addr::new(104, 18, 7, 96))];
         let result = filter.check_host_with_ips("anything.com", &public_ip);
         assert!(result.is_allowed());
+    }
+
+    #[tokio::test]
+    async fn failed_lookup_reports_why_instead_of_an_empty_list() {
+        // `.invalid` never resolves (RFC 6761), so this stays hermetic.
+        let filter = ProxyFilter::allow_all();
+        let check = filter
+            .resolve_approved_host("nono-test.invalid", 443)
+            .await
+            .unwrap();
+        assert!(check.resolved_addrs.is_empty());
+        let reason = check.dns_error.expect("lookup failure is reported");
+        assert!(reason.contains("nono-test.invalid"), "{reason}");
     }
 
     // --- resolve_approved_host (runtime approval re-vets against SSRF guard) ---

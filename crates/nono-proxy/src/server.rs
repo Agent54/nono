@@ -2393,6 +2393,7 @@ async fn handle_forward_http(
         connect::HostAuthorization::Authorized {
             addrs,
             approval_backend,
+            ..
         } => (addrs, approval_backend),
         connect::HostAuthorization::Denied { reason } => {
             let sanitised = reason.replace(['\r', '\n'], " ");

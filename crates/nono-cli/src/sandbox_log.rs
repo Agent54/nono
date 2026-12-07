@@ -19,8 +19,11 @@ use tracing::debug;
 
 #[cfg(target_os = "macos")]
 const LOG_STREAM_PREDICATE: &str = "((processID == 0) AND (senderImagePath CONTAINS \"/Sandbox\")) OR (process == \"sandboxd\") OR (subsystem == \"com.apple.sandbox.reporting\")";
+/// Distinct (sandbox, operation, target) denials kept per session. Long
+/// running servers hit far more than a one-shot command, and the reader
+/// stops once this is reached.
 #[cfg(target_os = "macos")]
-const MAX_VIOLATIONS: usize = 50;
+const MAX_VIOLATIONS: usize = 2000;
 /// Upper bound on recorded mediated-command PIDs, so a long session that
 /// launches many commands cannot grow the registry without limit.
 #[cfg(target_os = "macos")]
@@ -146,6 +149,22 @@ impl ViolationFilter {
     }
 }
 
+/// Read-only view of the denials a running collector has seen.
+#[cfg(target_os = "macos")]
+#[derive(Clone)]
+pub(crate) struct LiveViolations(Arc<Mutex<SharedViolations>>);
+
+#[cfg(target_os = "macos")]
+impl LiveViolations {
+    /// Denials from the session's own sandbox so far.
+    pub(crate) fn agent(&self) -> Vec<SandboxViolation> {
+        match self.0.lock() {
+            Ok(shared) => shared.collected.agent.clone(),
+            Err(poisoned) => poisoned.into_inner().collected.agent.clone(),
+        }
+    }
+}
+
 #[cfg(target_os = "macos")]
 pub struct SandboxLogCollector {
     child: Child,
@@ -239,6 +258,13 @@ impl SandboxLogCollector {
             reader_thread: Some(reader_thread),
             shared,
         })
+    }
+
+    /// A handle that reads what the stream has collected so far, for review
+    /// while the session is still running.
+    #[must_use]
+    pub(crate) fn live(&self) -> LiveViolations {
+        LiveViolations(Arc::clone(&self.shared))
     }
 
     #[must_use]

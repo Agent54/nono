@@ -325,6 +325,7 @@ and an `all` chain cannot take the review. `timeout_secs` defaults to 300.
     "session_id": "a8eaf175…",
     "command": "node",
     "profile": "t3",
+    "live": false,
     "items": [
       { "id": "0", "kind": "path", "path": "~/.t3/caches", "access": "read_write",
         "suggested_grant": "allow", "policy_override": false, "suppressible": true },
@@ -335,6 +336,13 @@ and an `all` chain cannot take the review. `timeout_secs` defaults to 300.
   }
 }
 ```
+
+On macOS the review also runs while the command is still in the foreground:
+about two seconds after new denials stop arriving, the new items are sent as
+one review with `"live": true`. Grants are saved to the profile right away and
+apply from the next run, because a running Seatbelt sandbox cannot be widened.
+Each item is sent once per session; the review at exit only lists items no
+earlier review has sent.
 
 `kind` is `path`, `seatbelt_rule`, `url_origin` or `url_localhost`.
 `suggested_grant` is the profile field the grant goes to (`allow`, `read`,

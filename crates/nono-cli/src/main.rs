@@ -38,6 +38,8 @@ mod jsonc;
 mod launch_runtime;
 #[cfg(target_os = "linux")]
 mod lineage_cgroup;
+#[cfg(target_os = "macos")]
+mod live_review;
 mod login_cmd;
 mod login_enrollment;
 #[cfg(target_os = "macos")]

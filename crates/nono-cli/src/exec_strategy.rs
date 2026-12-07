@@ -117,6 +117,12 @@ pub(crate) struct ProfileSaveOffer<'a> {
     /// Send the review to this webhook instead of drawing it on the terminal.
     pub(crate) review: Option<&'a crate::approval_runtime::ReviewWebhook>,
     pub(crate) session_id: Option<&'a str>,
+    /// Items already sent for review this session (`path|grant`); they are
+    /// not sent again.
+    pub(crate) already_reviewed: Option<&'a std::sync::Mutex<std::collections::BTreeSet<String>>>,
+    /// The review runs while the command is still in the foreground: print
+    /// nothing on the terminal, log instead.
+    pub(crate) live: bool,
 }
 
 fn offer_profile_save_for_child(
@@ -1632,6 +1638,25 @@ pub fn execute_supervised<F: FnMut(i32) -> bool>(
                 None
             };
 
+            // With a review webhook, denials are reviewed while the command
+            // runs instead of only after it exits.
+            #[cfg(target_os = "macos")]
+            let live_review = match (config.denial_review, sandbox_log_collector.as_ref()) {
+                (Some(webhook), Some(collector)) if !config.no_diagnostics => {
+                    crate::live_review::LiveReview::start(crate::live_review::LiveReviewContext {
+                        webhook: webhook.clone(),
+                        violations: collector.live(),
+                        caps: config.caps.clone(),
+                        command: config.command.to_vec(),
+                        compared_profile: config.profile_save_base.map(str::to_string),
+                        ignored_denial_paths: config.ignored_denial_paths.to_vec(),
+                        suppressed_operations: config.suppressed_system_service_operations.to_vec(),
+                        session_id: supervisor.map(|s| s.session_id.to_string()),
+                    })
+                }
+                _ => None,
+            };
+
             // Build initial-set path lookup for seccomp fast-path (Linux)
             // Stores (resolved_path, is_file) to distinguish file vs directory semantics:
             // - File capabilities: exact match only (no subpath access)
@@ -1838,6 +1863,12 @@ pub fn execute_supervised<F: FnMut(i32) -> bool>(
             #[cfg(target_os = "macos")]
             let (sandbox_violations, mediated_violations) =
                 (collected_violations.agent, collected_violations.mediated);
+            #[cfg(target_os = "macos")]
+            let live_reviewed = live_review.map(crate::live_review::LiveReview::finish);
+            #[cfg(not(target_os = "macos"))]
+            let live_reviewed: Option<
+                std::sync::Arc<std::sync::Mutex<std::collections::BTreeSet<String>>>,
+            > = None;
             #[cfg(not(target_os = "macos"))]
             let (sandbox_violations, mediated_violations): (
                 Vec<nono::SandboxViolation>,
@@ -1996,6 +2027,8 @@ pub fn execute_supervised<F: FnMut(i32) -> bool>(
                     url_denials: &url_denials,
                     review: config.denial_review,
                     session_id: pty_session_id.or_else(|| supervisor.map(|s| s.session_id)),
+                    already_reviewed: live_reviewed.as_deref(),
+                    live: false,
                 };
                 // An optional profile-save failure never changes the child status.
                 preserve_child_exit_after_profile_save(
@@ -2031,7 +2064,7 @@ fn should_suppress_diagnostics_for_tool_sandbox_denial(
 /// This runs the same logic as `nono why` but inline, so the diagnostic
 /// footer can show group names and fix guidance without asking the user
 /// to run a separate command.
-fn build_policy_explanations(
+pub(crate) fn build_policy_explanations(
     denials: &[nono::diagnostic::DenialRecord],
     sandbox_violations: &[nono::SandboxViolation],
     caps: &nono::CapabilitySet,

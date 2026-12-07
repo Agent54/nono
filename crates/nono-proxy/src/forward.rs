@@ -30,8 +30,6 @@ use tokio_rustls::TlsConnector;
 use tracing::debug;
 use zeroize::Zeroizing;
 
-/// Timeout for upstream TCP connect (matches the historical reverse-proxy value).
-const UPSTREAM_CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
 const UPSTREAM_REWRITE_READ_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Scheme of the upstream connection. `Http` is only legal for loopback
@@ -283,7 +281,7 @@ pub(crate) async fn open_tcp_upstream(upstream: &UpstreamSpec<'_>) -> Result<Tcp
                 // metadata check already applied to `resolved_addrs`.
                 Err(ProxyError::UpstreamConnect {
                     host: upstream.host.to_string(),
-                    reason: "DNS resolution returned no addresses".to_string(),
+                    reason: "DNS resolution failed or returned no addresses".to_string(),
                 })
             } else {
                 connect_to_resolved(resolved_addrs, upstream.host).await
@@ -314,27 +312,7 @@ pub(crate) async fn open_tcp_upstream(upstream: &UpstreamSpec<'_>) -> Result<Tcp
 /// Tries each address in order until one succeeds. Connecting to the IP
 /// directly (not re-resolving the hostname) prevents DNS rebinding TOCTOU.
 async fn connect_to_resolved(addrs: &[SocketAddr], host: &str) -> Result<TcpStream> {
-    let mut last_err = None;
-    for addr in addrs {
-        match tokio::time::timeout(UPSTREAM_CONNECT_TIMEOUT, TcpStream::connect(addr)).await {
-            Ok(Ok(stream)) => {
-                crate::upstream_socket::set_liveness(&stream);
-                return Ok(stream);
-            }
-            Ok(Err(e)) => {
-                debug!("Connect to {} failed: {}", addr, e);
-                last_err = Some(e.to_string());
-            }
-            Err(_) => {
-                debug!("Connect to {} timed out", addr);
-                last_err = Some("connection timed out".to_string());
-            }
-        }
-    }
-    Err(ProxyError::UpstreamConnect {
-        host: host.to_string(),
-        reason: last_err.unwrap_or_else(|| "no addresses to connect to".to_string()),
-    })
+    crate::connect::connect_to_resolved(addrs, host).await
 }
 
 async fn write_request<S>(stream: &mut S, request: &[u8], body: &[u8]) -> Result<()>
@@ -864,7 +842,7 @@ mod tests {
             ProxyError::UpstreamConnect { host, reason } => {
                 assert_eq!(host, "does-not-resolve.invalid");
                 assert!(
-                    reason.contains("DNS resolution returned no addresses"),
+                    reason.contains("DNS resolution failed or returned no addresses"),
                     "unexpected reason: {reason}"
                 );
             }
