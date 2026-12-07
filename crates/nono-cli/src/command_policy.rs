@@ -797,9 +797,23 @@ impl CommandEdgeConfig {
     }
 }
 
+/// Starting point of a command sandbox's filesystem grants.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum CommandSandboxInherit {
+    /// Start from the session's own filesystem grants and filesystem deny
+    /// rules, then add this sandbox's `fs_*` entries. Never more than the
+    /// agent already has, plus what the command policy lists.
+    Session,
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct CommandSandboxConfig {
+    /// `session` starts from the session's filesystem grants instead of an
+    /// empty set. `None` keeps the minimal baseline.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub inherit: Option<CommandSandboxInherit>,
     #[serde(default)]
     pub fs_read: Vec<String>,
     #[serde(default)]
@@ -884,6 +898,7 @@ impl CommandKeychainAccess {
 impl CommandSandboxConfig {
     fn merge_child(&self, child: &Self) -> Self {
         Self {
+            inherit: child.inherit.or(self.inherit),
             fs_read: dedup_append(&self.fs_read, &child.fs_read),
             fs_read_file: dedup_append(&self.fs_read_file, &child.fs_read_file),
             fs_write: dedup_append(&self.fs_write, &child.fs_write),

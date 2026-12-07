@@ -2128,6 +2128,11 @@
           "items": { "type": "string" },
           "description": "Exact file write grants in the selected command sandbox policy."
         },
+        "inherit": {
+          "type": "string",
+          "enum": ["session"],
+          "description": "Start the command sandbox from the session's own filesystem grants (and, on macOS, its filesystem deny and allow rules) instead of an empty set, then add this policy's fs_* entries. Never grants more than the agent already has plus what this policy lists."
+        },
         "unix_socket_bind": {
           "type": "array",
           "items": { "type": "string" },

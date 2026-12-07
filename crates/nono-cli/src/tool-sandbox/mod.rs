@@ -370,6 +370,33 @@ pub(crate) fn agent_can_write(
         && (path.starts_with(policy_root) || caps_grant(outer_caps, path, nono::AccessMode::Write))
 }
 
+/// `sandbox.inherit: "session"`: give a command sandbox the session's own
+/// filesystem grants, plus (on macOS) the session's raw filesystem rules in
+/// their original order, so a deny that protects a path inside a granted
+/// directory still applies. Network, process and other rules are not copied;
+/// the command's own policy and exec gate decide those.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub(crate) fn inherit_session_fs(
+    caps: &mut nono::CapabilitySet,
+    policy: &crate::command_policy::CommandSandboxConfig,
+    outer_caps: &nono::CapabilitySet,
+) -> nono::Result<()> {
+    if policy.inherit != Some(crate::command_policy::CommandSandboxInherit::Session) {
+        return Ok(());
+    }
+    for capability in outer_caps.fs_capabilities() {
+        caps.add_fs(capability.clone());
+    }
+    #[cfg(target_os = "macos")]
+    for rule in outer_caps.platform_rules() {
+        let trimmed = rule.trim_start();
+        if trimmed.starts_with("(deny file") || trimmed.starts_with("(allow file") {
+            caps.add_platform_rule(rule.clone())?;
+        }
+    }
+    Ok(())
+}
+
 // A policy's fs_write_file entries are best-effort: not every candidate
 // path exists on every machine (e.g. a log file some other tool creates
 // lazily). Skip a missing one rather than denying the whole command —
@@ -524,6 +551,53 @@ mod lexically_normalize_tests {
         let normalized = lexically_normalize(&PathBuf::from("/../escaped"));
 
         assert_eq!(normalized, PathBuf::from("/../escaped"));
+    }
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(test)]
+mod inherit_session_fs_tests {
+    use super::inherit_session_fs;
+    use crate::command_policy::{CommandSandboxConfig, CommandSandboxInherit};
+    use nono::{AccessMode, CapabilitySet, FsCapability};
+
+    fn session_caps(dir: &std::path::Path) -> CapabilitySet {
+        let mut outer = CapabilitySet::new();
+        outer.add_fs(FsCapability::new_dir(dir, AccessMode::ReadWrite).expect("grant"));
+        #[cfg(target_os = "macos")]
+        {
+            outer
+                .add_platform_rule("(deny file-read-data (subpath \"/nono-test/secret\"))")
+                .expect("deny rule");
+            outer
+                .add_platform_rule("(allow mach-lookup (global-name \"com.example\"))")
+                .expect("mach rule");
+        }
+        outer
+    }
+
+    #[test]
+    fn copies_session_grants_and_file_rules_only_when_asked() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let outer = session_caps(dir.path());
+
+        let mut plain = CapabilitySet::new();
+        inherit_session_fs(&mut plain, &CommandSandboxConfig::default(), &outer).expect("plain");
+        assert!(plain.fs_capabilities().is_empty());
+
+        let policy = CommandSandboxConfig {
+            inherit: Some(CommandSandboxInherit::Session),
+            ..CommandSandboxConfig::default()
+        };
+        let mut inherited = CapabilitySet::new();
+        inherit_session_fs(&mut inherited, &policy, &outer).expect("inherit");
+        assert_eq!(inherited.fs_capabilities().len(), 1);
+        assert_eq!(inherited.fs_capabilities()[0].access, AccessMode::ReadWrite);
+        #[cfg(target_os = "macos")]
+        assert_eq!(
+            inherited.platform_rules(),
+            &["(deny file-read-data (subpath \"/nono-test/secret\"))".to_string()]
+        );
     }
 }
 

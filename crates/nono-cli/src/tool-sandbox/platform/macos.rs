@@ -3183,6 +3183,7 @@ fn build_child_caps(
     add_executable_shape_baseline(&mut caps, binary)?;
     add_chaining_control_caps(&mut caps, state)?;
     add_macos_cwd_metadata_rules(&mut caps, cwd)?;
+    super::inherit_session_fs(&mut caps, policy, &state.outer_caps)?;
     add_policy_fs(
         &mut caps,
         policy,

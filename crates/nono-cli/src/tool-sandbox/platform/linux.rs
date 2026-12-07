@@ -3722,6 +3722,7 @@ fn build_child_caps(
     add_executable_shape_baseline(&mut caps, state, binary)?;
     add_interpreted_script_read(&mut caps, state, binary, request)?;
     add_chaining_control_caps(&mut caps, state)?;
+    super::inherit_session_fs(&mut caps, policy, &state.outer_caps)?;
     add_policy_fs(
         &mut caps,
         policy,
