@@ -11,9 +11,13 @@ use std::io::{BufRead, BufReader};
 #[cfg(target_os = "macos")]
 use std::process::{Child, Command, Stdio};
 #[cfg(target_os = "macos")]
+use std::sync::atomic::{AtomicBool, Ordering};
+#[cfg(target_os = "macos")]
 use std::sync::{Arc, Mutex};
 #[cfg(target_os = "macos")]
 use std::thread::{self, JoinHandle};
+#[cfg(target_os = "macos")]
+use std::time::{Duration, Instant};
 #[cfg(target_os = "macos")]
 use tracing::debug;
 
@@ -92,6 +96,18 @@ impl SharedViolations {
             }
         }
         self.seen.len() < MAX_VIOLATIONS
+    }
+
+    /// Record a denial already attributed to a mediated command.
+    fn push_mediated(&mut self, mediated: MediatedViolation) {
+        let key = (
+            mediated.command.clone(),
+            mediated.violation.operation.clone(),
+            mediated.violation.target.clone().unwrap_or_default(),
+        );
+        if self.seen.len() < MAX_VIOLATIONS && self.seen.insert(key) {
+            self.collected.mediated.push(mediated);
+        }
     }
 }
 
@@ -174,7 +190,25 @@ pub struct SandboxLogCollector {
     tag: Option<String>,
     reader_thread: Option<JoinHandle<()>>,
     shared: Arc<Mutex<SharedViolations>>,
+    /// Background query that fills in what the stream missed while it was
+    /// attaching. Once it has run, the exit no longer needs its own query.
+    catchup: Option<JoinHandle<()>>,
+    catchup_done: Arc<AtomicBool>,
+    stop: Arc<AtomicBool>,
 }
+
+/// When the start-up catch-up query runs, and how far back it looks. The
+/// stream attaches well within this window.
+#[cfg(target_os = "macos")]
+const CATCHUP_DELAY: Duration = Duration::from_secs(5);
+#[cfg(target_os = "macos")]
+const CATCHUP_WINDOW_SECS: u64 = 8;
+/// Window of the exit query for sessions that ended before the catch-up.
+#[cfg(target_os = "macos")]
+const EXIT_WINDOW_SECS: u64 = 10;
+/// Time the stream gets to deliver the last denials before it is stopped.
+#[cfg(target_os = "macos")]
+const STREAM_TAIL: Duration = Duration::from_millis(300);
 
 #[cfg(target_os = "macos")]
 impl SandboxLogCollector {
@@ -249,6 +283,45 @@ impl SandboxLogCollector {
             })
             .ok()?;
 
+        // Only a tagged sandbox can be attributed exactly from a window of
+        // the log, so only then is the catch-up worth running.
+        let stop = Arc::new(AtomicBool::new(false));
+        let catchup_done = Arc::new(AtomicBool::new(false));
+        let catchup = tag.as_ref().and_then(|_| {
+            let filter = ViolationFilter {
+                pid: Some(child_pid),
+                process_name: command_name.clone(),
+                mediated: mediated.clone(),
+                tag: tag.clone(),
+            };
+            let shared = Arc::clone(&shared);
+            let stop = Arc::clone(&stop);
+            let done = Arc::clone(&catchup_done);
+            thread::Builder::new()
+                .name("nono-sandbox-log-catchup".to_string())
+                .spawn(move || {
+                    let started = Instant::now();
+                    while started.elapsed() < CATCHUP_DELAY {
+                        if stop.load(Ordering::SeqCst) {
+                            return;
+                        }
+                        thread::sleep(Duration::from_millis(100));
+                    }
+                    if let Some(found) = collect_historical_violations(&filter, CATCHUP_WINDOW_SECS)
+                        && let Ok(mut guard) = shared.lock()
+                    {
+                        for violation in found.agent {
+                            guard.push(&filter, i64::from(child_pid), violation);
+                        }
+                        for mediated in found.mediated {
+                            guard.push_mediated(mediated);
+                        }
+                    }
+                    done.store(true, Ordering::SeqCst);
+                })
+                .ok()
+        });
+
         Some(Self {
             child,
             child_pid,
@@ -257,6 +330,9 @@ impl SandboxLogCollector {
             tag,
             reader_thread: Some(reader_thread),
             shared,
+            catchup,
+            catchup_done,
+            stop,
         })
     }
 
@@ -278,6 +354,17 @@ impl SandboxLogCollector {
     }
 
     fn finish_inner(mut self, include_historical_fallback: bool) -> CollectedViolations {
+        self.stop.store(true, Ordering::SeqCst);
+        if let Some(catchup) = self.catchup.take() {
+            let _ = catchup.join();
+        }
+        // After the catch-up has covered the start, the stream has the rest;
+        // give it a moment for the last denials instead of a full query.
+        let caught_up = self.catchup_done.load(Ordering::SeqCst);
+        if caught_up {
+            thread::sleep(STREAM_TAIL);
+        }
+
         // Kill the real-time stream — it may or may not have captured
         // events depending on timing.
         let _ = self.child.kill();
@@ -308,6 +395,7 @@ impl SandboxLogCollector {
         // stream starts late and can miss the first and last ones.
         let tagged = self.tag.is_some();
         if include_historical_fallback
+            && !caught_up
             && (tagged || (violations.agent.is_empty() && violations.mediated.is_empty()))
         {
             let filter = ViolationFilter {
@@ -316,7 +404,7 @@ impl SandboxLogCollector {
                 mediated: self.mediated.clone(),
                 tag: self.tag.clone(),
             };
-            if let Some(historical) = collect_historical_violations(&filter) {
+            if let Some(historical) = collect_historical_violations(&filter, EXIT_WINDOW_SECS) {
                 violations = if tagged {
                     merge_violations(violations, historical)
                 } else {
@@ -327,6 +415,47 @@ impl SandboxLogCollector {
 
         violations
     }
+}
+
+/// Whether `pid` is `root` or a running descendant of it. Walks parent PIDs
+/// up to a fixed depth; a process that already exited is not attributed.
+#[cfg(target_os = "macos")]
+fn is_live_descendant(pid: i32, root: i32) -> bool {
+    let mut current = pid;
+    for _ in 0..64 {
+        if current == root {
+            return true;
+        }
+        if current <= 1 {
+            return false;
+        }
+        // SAFETY: proc_bsdinfo is a plain C struct of integers and byte
+        // arrays, for which all-zero is a valid value.
+        let mut info: nix::libc::proc_bsdinfo = unsafe { std::mem::zeroed() };
+        let size = std::mem::size_of::<nix::libc::proc_bsdinfo>() as i32;
+        // SAFETY: `info` is a zeroed, properly aligned proc_bsdinfo and
+        // `size` is its exact size; proc_pidinfo writes at most `size` bytes.
+        let written = unsafe {
+            nix::libc::proc_pidinfo(
+                current,
+                nix::libc::PROC_PIDTBSDINFO,
+                0,
+                std::ptr::addr_of_mut!(info).cast(),
+                size,
+            )
+        };
+        if written != size {
+            return false;
+        }
+        let Ok(parent) = i32::try_from(info.pbi_ppid) else {
+            return false;
+        };
+        if parent == current {
+            return false;
+        }
+        current = parent;
+    }
+    false
 }
 
 /// Union of two collections, keeping the first occurrence of each
@@ -376,8 +505,12 @@ pub struct SandboxLogCollector;
 /// pick up denials from unrelated sandboxed apps (Safari, Messages, etc.) that
 /// happened to deny a filesystem op in the same window.
 #[cfg(target_os = "macos")]
-fn collect_historical_violations(filter: &ViolationFilter) -> Option<CollectedViolations> {
+fn collect_historical_violations(
+    filter: &ViolationFilter,
+    window_secs: u64,
+) -> Option<CollectedViolations> {
     let predicate = LOG_STREAM_PREDICATE;
+    let window = format!("{window_secs}s");
 
     let output = Command::new("/usr/bin/log")
         .args([
@@ -385,7 +518,7 @@ fn collect_historical_violations(filter: &ViolationFilter) -> Option<CollectedVi
             "--style",
             "ndjson",
             "--last",
-            "10s",
+            window.as_str(),
             "--predicate",
             predicate,
         ])
@@ -579,7 +712,19 @@ fn parse_tagged_event_message(
     // A tagged sandbox adds its `(with message ...)` text on the next line.
     let (first_line, tail) = message.split_once('\n').unwrap_or((message, ""));
     let first_line = first_line.trim();
-    let tagged = from_kernel && filter.matches_tag(tail);
+    // Untagged kernel denials (a refused setuid exec has no rule to carry the
+    // tag) still belong to the session when the process is a descendant.
+    let tagged = from_kernel
+        && (filter.matches_tag(tail)
+            || filter.pid.is_some_and(|root| {
+                first_line
+                    .split_once("Sandbox: ")
+                    .map_or(first_line, |(_, rest)| rest)
+                    .split_once(") deny(")
+                    .and_then(|(name_pid, _)| name_pid.rsplit_once('('))
+                    .and_then(|(_, pid)| pid.parse::<i32>().ok())
+                    .is_some_and(|pid| is_live_descendant(pid, root))
+            }));
     let sandbox_line = first_line
         .split_once("Sandbox: ")
         .map(|(_, suffix)| suffix)
@@ -720,6 +865,15 @@ mod tests {
         let violation = parse_violation_line(&tagged_filter(), &line).expect("tagged denial");
         assert_eq!(violation.operation, "file-write-create");
         assert_eq!(violation.target.as_deref(), Some("/Users/test/.t3/x"));
+    }
+
+    #[test]
+    fn live_descendant_walks_parent_pids() {
+        let me = i32::try_from(std::process::id()).expect("pid");
+        let parent = i32::try_from(std::os::unix::process::parent_id()).expect("ppid");
+        assert!(super::is_live_descendant(me, me));
+        assert!(super::is_live_descendant(me, parent));
+        assert!(!super::is_live_descendant(parent, me));
     }
 
     #[test]
