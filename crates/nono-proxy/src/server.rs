@@ -1061,9 +1061,13 @@ impl ProxyState {
     /// `network.approval_backends` backend is configured. Shared by the
     /// CONNECT and plain-HTTP forward paths so both use the same backend,
     /// session cache, and in-flight prompt coalescing.
+    ///
+    /// `client_name` is the named client the request authenticated as (see
+    /// `handle_connection`), `None` on a single-token proxy.
     fn network_approval(
         &self,
         client: Option<std::net::SocketAddr>,
+        client_name: Option<String>,
     ) -> Option<connect::NetworkApproval<'_>> {
         self.network_approval_backend
             .as_ref()
@@ -1073,6 +1077,7 @@ impl ProxyState {
                 in_flight: self.network_inflight.as_ref(),
                 session_id: &self.network_session_id,
                 client,
+                client_name,
             })
     }
 }
@@ -1777,6 +1782,42 @@ async fn handle_connection(mut stream: tokio::net::TcpStream, state: &ProxyState
 
     let first_line = first_line.trim_end();
 
+    // A proxy shared by named clients (`nono proxy --clients-file`)
+    // authenticates each request as one client, then hands the downstream
+    // paths the session token so their existing validation applies unchanged.
+    let (header_bytes, client_name) = if state.config.clients.is_empty() {
+        (header_bytes, None)
+    } else if let Some(client) =
+        token::authenticate_proxy_client(&header_bytes, &state.config.clients)
+    {
+        let name = client.name.clone();
+        (
+            token::with_session_proxy_auth(&header_bytes, &state.session_token),
+            Some(name),
+        )
+    } else {
+        let mode = if first_line.starts_with("CONNECT ") {
+            audit::ProxyMode::Connect
+        } else {
+            audit::ProxyMode::Reverse
+        };
+        audit::log_denied(
+            state.audit_log.as_ref(),
+            mode,
+            &audit::EventContext {
+                auth_mechanism: Some(nono::undo::NetworkAuditAuthMechanism::ProxyAuthorization),
+                auth_outcome: Some(nono::undo::NetworkAuditAuthOutcome::Failed),
+                denial_category: Some(nono::undo::NetworkAuditDenialCategory::AuthenticationFailed),
+                ..audit::EventContext::default()
+            },
+            "unknown",
+            0,
+            "proxy client credentials missing or invalid",
+        );
+        connect::write_proxy_auth_challenge(&mut stream).await?;
+        return Ok(());
+    };
+
     // Dispatch by method
     if first_line.starts_with("CONNECT ") {
         // Resolve how the transparent CONNECT path treats Proxy-Authorization.
@@ -2115,7 +2156,7 @@ async fn handle_connection(mut stream: tokio::net::TcpStream, state: &ProxyState
 
         // Interactive approval for CONNECT hosts not on the allowlist. Not
         // applied to the chained external-proxy path (that upstream enforces).
-        let network_approval = state.network_approval(stream.peer_addr().ok());
+        let network_approval = state.network_approval(stream.peer_addr().ok(), client_name);
 
         if let Some(ext_config) = use_external {
             external::handle_external_proxy(
@@ -2199,7 +2240,15 @@ async fn handle_connection(mut stream: tokio::net::TcpStream, state: &ProxyState
         // This branch is checked BEFORE the origin-form reverse-proxy path so
         // that absolute-form URLs never reach parse_service_prefix (which
         // would misread the scheme as a service name — see issue #1334).
-        handle_forward_http(first_line, &mut stream, &header_bytes, &buffered, state).await
+        handle_forward_http(
+            first_line,
+            &mut stream,
+            &header_bytes,
+            &buffered,
+            state,
+            client_name,
+        )
+        .await
     } else if classify_request_target(first_line) == RequestTargetForm::AbsoluteHttps {
         // Absolute-form `https://…` cannot be forwarded as cleartext: the
         // proxy would have to originate TLS to the upstream on the client's
@@ -2291,6 +2340,7 @@ async fn handle_forward_http(
     header_bytes: &[u8],
     buffered: &[u8],
     state: &ProxyState,
+    client_name: Option<String>,
 ) -> Result<()> {
     // 1. Proxy-Authorization gate — identical to the reverse-proxy
     //    no-credential branch: 407 on missing/invalid auth, with an audit
@@ -2381,7 +2431,7 @@ async fn handle_forward_http(
     let network_approval = if chain_external {
         None
     } else {
-        state.network_approval(stream.peer_addr().ok())
+        state.network_approval(stream.peer_addr().ok(), client_name)
     };
     let (resolved_addrs, approved_backend) = match connect::authorize_host(
         audit::ProxyMode::Reverse,
@@ -8768,6 +8818,117 @@ mod tests {
                         == Some(nono::undo::NetworkAuditDenialCategory::HostDenied)
             ),
             "expected an ApproveDenied audit event, got: {events:?}"
+        );
+
+        handle.shutdown();
+    }
+
+    // --- Named proxy clients (`nono proxy --clients-file`) ---
+
+    /// Grants every network approval and records the requesting client.
+    struct ClientRecordingBackend {
+        clients: std::sync::Mutex<Vec<Option<String>>>,
+    }
+
+    impl nono::ApprovalBackend for ClientRecordingBackend {
+        fn request_approval(
+            &self,
+            request: &nono::ApprovalRequest,
+        ) -> nono::Result<nono::ApprovalDecision> {
+            if let nono::ApprovalRequest::Network { client, .. } = request {
+                self.clients
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .push(client.clone());
+            }
+            Ok(nono::ApprovalDecision::Granted)
+        }
+
+        fn backend_name(&self) -> &str {
+            "client-recording"
+        }
+    }
+
+    /// Absolute-form `GET` through the proxy with `userinfo` as Basic auth.
+    async fn send_forward_get_as(
+        handle: &ProxyHandle,
+        target: &str,
+        host: &str,
+        userinfo: &str,
+    ) -> String {
+        use base64::Engine;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let mut stream = tokio::net::TcpStream::connect(("127.0.0.1", handle.port))
+            .await
+            .unwrap();
+        let creds = base64::engine::general_purpose::STANDARD.encode(userinfo);
+        let request = format!(
+            "GET {target} HTTP/1.1\r\nHost: {host}\r\nProxy-Authorization: Basic {creds}\r\n\r\n"
+        );
+        stream.write_all(request.as_bytes()).await.unwrap();
+        let mut response = Vec::new();
+        stream.read_to_end(&mut response).await.unwrap();
+        String::from_utf8_lossy(&response).to_string()
+    }
+
+    /// Each request authenticates as one named client, whose name reaches the
+    /// approval backend; borrowed names and the session token are refused.
+    #[tokio::test]
+    async fn named_clients_authenticate_with_their_own_password() {
+        const T3_PASS: &str = "t3-code-password-0123456789";
+        const CODEX_PASS: &str = "codex-password-0123456789ab";
+        let (origin_addr, _origin_rx) = spawn_echo_origin().await;
+        let recorder = Arc::new(ClientRecordingBackend {
+            clients: std::sync::Mutex::new(Vec::new()),
+        });
+        let backend: Arc<dyn nono::ApprovalBackend> = recorder.clone();
+        let config = ProxyConfig {
+            strict_connect_auth: true,
+            clients: vec![
+                crate::config::ProxyClient::new("t3-code", Zeroizing::new(T3_PASS.to_string()))
+                    .unwrap(),
+                crate::config::ProxyClient::new("codex", Zeroizing::new(CODEX_PASS.to_string()))
+                    .unwrap(),
+            ],
+            ..not_allowlisted_config()
+        };
+        let handle = start_with_network_approval(
+            config,
+            None,
+            None,
+            None,
+            Some(backend),
+            "test-session".to_string(),
+        )
+        .await
+        .unwrap();
+        let authority = format!("127.0.0.1:{}", origin_addr.port());
+        let target = format!("http://{authority}/hello");
+
+        let session_userinfo = format!("nono:{}", handle.token.as_str());
+        for refused in [
+            format!("codex:{T3_PASS}"),
+            "t3-code:wrong-password-0123456789".to_string(),
+            session_userinfo,
+        ] {
+            let response = send_forward_get_as(&handle, &target, &authority, &refused).await;
+            assert!(
+                response.starts_with("HTTP/1.1 407"),
+                "{refused:?} must be refused, got: {response}"
+            );
+        }
+        assert!(recorder.clients.lock().unwrap().is_empty());
+
+        let response =
+            send_forward_get_as(&handle, &target, &authority, &format!("t3-code:{T3_PASS}")).await;
+        assert!(
+            response.starts_with("HTTP/1.1 200"),
+            "an authenticated client should be forwarded, got: {response}"
+        );
+        assert_eq!(
+            *recorder.clients.lock().unwrap(),
+            vec![Some("t3-code".to_string())]
         );
 
         handle.shutdown();

@@ -1517,8 +1517,23 @@ pub struct ProxyArgs {
 
     /// Disable session-token auth: accept every request on the bind address.
     /// Refused for non-loopback bind addresses. Use with care.
-    #[arg(long, conflicts_with = "pass", help_heading = "PROXY")]
+    #[arg(long, conflicts_with_all = ["pass", "clients_file"], help_heading = "PROXY")]
     pub no_auth: bool,
+
+    /// Share the proxy between named clients, each with its own password.
+    /// The file has one `name:password` line per client (`#` starts a
+    /// comment); names use A-Z a-z 0-9 . _ - and passwords need at least 16
+    /// characters. Clients authenticate with `Proxy-Authorization: Basic
+    /// name:password` (proxy URL `http://name:password@host:port`), and
+    /// approval backends receive the client's name.
+    #[arg(
+        long,
+        value_name = "PATH",
+        env = "NONO_PROXY_CLIENTS_FILE",
+        conflicts_with = "pass",
+        help_heading = "PROXY"
+    )]
+    pub clients_file: Option<std::path::PathBuf>,
 
     /// Use this exact password as the proxy credential instead of a randomly
     /// generated session token. Clients present it via Proxy-Authorization

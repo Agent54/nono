@@ -144,6 +144,7 @@ mod tests {
             reason: Some("secret reason must not be displayed".into()),
             child_pid: 42,
             session_id: "test-session".into(),
+            client: None,
         }
     }
 

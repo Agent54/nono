@@ -160,9 +160,28 @@ pub struct NetworkApproval<'a> {
     /// The sandboxed client's end of the proxy connection, used to find the
     /// process that asked (`child_pid`). `None` when unknown.
     pub client: Option<std::net::SocketAddr>,
+    /// Named client the request authenticated as on a proxy shared by several
+    /// clients (see [`token::authenticate_proxy_client`]). Reported to the
+    /// backend and used to scope session decisions, so one client's "Always"
+    /// answer never applies to another. `None` on a single-token proxy.
+    pub client_name: Option<String>,
 }
 
+/// Separates a client name from the host in a session-decision key. Neither a
+/// normalized host nor a validated client name can contain it.
+const CLIENT_KEY_SEPARATOR: char = '\u{1f}';
+
 impl NetworkApproval<'_> {
+    /// Session-cache and prompt-coalescing key for `(host, port)`, scoped to
+    /// the client name when there is one. Without a name the key is the plain
+    /// `(host, port)` used before client names existed.
+    fn decision_key(&self, host: &str, port: u16) -> (String, u16) {
+        match &self.client_name {
+            Some(name) => (format!("{name}{CLIENT_KEY_SEPARATOR}{host}"), port),
+            None => (host.to_string(), port),
+        }
+    }
+
     /// Look up a previously recorded session decision. Poison is recovered
     /// (a panicked holder cannot leave the cache unusable / fail-open).
     fn cached_decision(&self, key: &(String, u16)) -> Option<bool> {
@@ -504,7 +523,7 @@ async fn maybe_approve_host(
     let host = normalized_host.as_str();
 
     let backend_name = approval.backend.backend_name().to_string();
-    let key = (host.to_string(), port);
+    let key = approval.decision_key(host, port);
 
     let allow = loop {
         // Check the cache while holding the election lock: a leader may have
@@ -580,6 +599,7 @@ async fn run_prompt(
         reason: None,
         child_pid,
         session_id: approval.session_id.to_string(),
+        client: approval.client_name.clone(),
     };
     let configured_timeout = approval.backend.approval_timeout();
     let budget = configured_timeout.unwrap_or(NETWORK_APPROVAL_UNBOUNDED_BACKSTOP);
@@ -1052,6 +1072,7 @@ mod tests {
             in_flight: &in_flight,
             session_id: "test",
             client: None,
+            client_name: None,
         };
 
         assert_eq!(approval.cached_decision(&("a.com".to_string(), 443)), None);
@@ -1084,6 +1105,7 @@ mod tests {
             in_flight: &in_flight,
             session_id: "test",
             client: None,
+            client_name: None,
         };
         let filter = ProxyFilter::allow_all();
 
@@ -1135,6 +1157,7 @@ mod tests {
             in_flight: &in_flight,
             session_id: "test",
             client: None,
+            client_name: None,
         };
         let filter = ProxyFilter::new(&[]);
 
@@ -1171,6 +1194,7 @@ mod tests {
             in_flight: &in_flight,
             session_id: "test",
             client: None,
+            client_name: None,
         };
         let filter = ProxyFilter::new(&[]);
 
@@ -1193,6 +1217,70 @@ mod tests {
         );
     }
 
+    /// Records the `client` of every network request it answers.
+    struct RecordingBackend {
+        decision: ApprovalDecision,
+        clients: Mutex<Vec<Option<String>>>,
+    }
+
+    impl nono::ApprovalBackend for RecordingBackend {
+        fn request_approval(&self, request: &ApprovalRequest) -> nono::Result<ApprovalDecision> {
+            if let ApprovalRequest::Network { client, .. } = request {
+                self.clients
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .push(client.clone());
+            }
+            Ok(self.decision.clone())
+        }
+
+        fn backend_name(&self) -> &str {
+            "recording"
+        }
+    }
+
+    #[tokio::test]
+    async fn session_decisions_are_scoped_to_the_client_name() {
+        let recorder = Arc::new(RecordingBackend {
+            decision: ApprovalDecision::DeniedForSession,
+            clients: Mutex::new(Vec::new()),
+        });
+        let backend: Arc<dyn nono::ApprovalBackend> = recorder.clone();
+        let decisions = Mutex::new(HashMap::new());
+        let in_flight = empty_in_flight();
+        let approval_for = |client_name: Option<&str>| NetworkApproval {
+            backend: &backend,
+            session_decisions: &decisions,
+            in_flight: &in_flight,
+            session_id: "test",
+            client: None,
+            client_name: client_name.map(str::to_string),
+        };
+        let filter = ProxyFilter::new(&[]);
+        let host = "blocked.example.com";
+
+        for client_name in [Some("t3-code"), Some("codex"), None, Some("t3-code"), None] {
+            let approval = approval_for(client_name);
+            let out =
+                maybe_approve_host(host, 443, &deny_not_allowed(host), Some(&approval), &filter)
+                    .await
+                    .unwrap();
+            assert!(out.is_denied(), "{client_name:?}");
+        }
+
+        // Each client is asked once; its "Always deny" never answers for
+        // another client or for unnamed connections.
+        assert_eq!(
+            *recorder.clients.lock().unwrap(),
+            vec![Some("t3-code".to_string()), Some("codex".to_string()), None]
+        );
+        // Unnamed connections keep the historical (host, port) key.
+        assert_eq!(
+            approval_for(None).cached_decision(&(host.to_string(), 443)),
+            Some(false)
+        );
+    }
+
     #[tokio::test]
     async fn maybe_approve_session_deny_covers_case_and_trailing_dot_variants() {
         let calls = Arc::new(AtomicUsize::new(0));
@@ -1208,6 +1296,7 @@ mod tests {
             in_flight: &in_flight,
             session_id: "test",
             client: None,
+            client_name: None,
         };
         let filter = ProxyFilter::new(&[]);
 
@@ -1251,6 +1340,7 @@ mod tests {
             in_flight: &in_flight,
             session_id: "test",
             client: None,
+            client_name: None,
         };
         let filter = ProxyFilter::new(&[]);
 
@@ -1313,6 +1403,7 @@ mod tests {
                 in_flight: &in_flight,
                 session_id: "queued",
                 client: None,
+                client_name: None,
             };
             let key = ("blocked.example.com".to_string(), 443);
             let (decision, ()) = tokio::join!(
@@ -1377,6 +1468,7 @@ mod tests {
             in_flight: &in_flight,
             session_id: "test",
             client: None,
+            client_name: None,
         };
         let filter = ProxyFilter::new(&[]);
 
@@ -1469,6 +1561,7 @@ mod tests {
             in_flight: &in_flight,
             session_id: "test",
             client: None,
+            client_name: None,
         };
         let filter = ProxyFilter::new_strict(&[]);
         let result = deny_not_allowed("127.0.0.1");
@@ -1529,6 +1622,7 @@ mod tests {
             in_flight: &in_flight,
             session_id: "test",
             client: None,
+            client_name: None,
         };
         let allowed = ProxyFilter::new_strict(&[]);
         let denied = ProxyFilter::new_strict(&[]).with_denied_hosts(&["127.0.0.1".to_string()]);

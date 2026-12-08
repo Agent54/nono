@@ -24,6 +24,64 @@ pub enum InjectMode {
     BasicAuth,
 }
 
+/// Longest client name accepted for a [`ProxyClient`].
+pub const PROXY_CLIENT_NAME_MAX_LEN: usize = 64;
+
+/// Shortest client password accepted for a [`ProxyClient`].
+pub const PROXY_CLIENT_PASSWORD_MIN_LEN: usize = 16;
+
+/// A named client of a shared standalone `nono proxy`, with its own password.
+#[derive(Clone)]
+pub struct ProxyClient {
+    /// Name reported to approval backends; `[A-Za-z0-9._-]{1,64}`.
+    pub name: String,
+    /// The client's proxy password.
+    pub password: Zeroizing<String>,
+}
+
+impl ProxyClient {
+    /// Validate and build a client. Fails on an invalid name or a password
+    /// shorter than [`PROXY_CLIENT_PASSWORD_MIN_LEN`] or containing whitespace.
+    pub fn new(name: &str, password: Zeroizing<String>) -> std::result::Result<Self, String> {
+        if !is_valid_proxy_client_name(name) {
+            return Err(format!(
+                "invalid proxy client name {name:?}: use 1-{PROXY_CLIENT_NAME_MAX_LEN} of A-Z a-z 0-9 . _ -"
+            ));
+        }
+        if password.len() < PROXY_CLIENT_PASSWORD_MIN_LEN
+            || password.chars().any(char::is_whitespace)
+        {
+            return Err(format!(
+                "proxy client {name:?}: password must be at least \
+                 {PROXY_CLIENT_PASSWORD_MIN_LEN} characters without whitespace"
+            ));
+        }
+        Ok(Self {
+            name: name.to_string(),
+            password,
+        })
+    }
+}
+
+impl std::fmt::Debug for ProxyClient {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ProxyClient")
+            .field("name", &self.name)
+            .field("password", &"[REDACTED]")
+            .finish()
+    }
+}
+
+/// Whether `name` is usable as a [`ProxyClient`] name.
+#[must_use]
+pub fn is_valid_proxy_client_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= PROXY_CLIENT_NAME_MAX_LEN
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+}
+
 /// Configuration for the proxy server.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ProxyConfig {
@@ -95,6 +153,19 @@ pub struct ProxyConfig {
     /// `require_auth` is `false`.
     #[serde(default, skip)]
     pub session_token: Option<Zeroizing<String>>,
+
+    /// Named client credentials for a standalone `nono proxy` shared by
+    /// several workloads (`nono proxy --clients-file`).
+    ///
+    /// When non-empty, every request must authenticate as one of these
+    /// clients (`Proxy-Authorization: Basic <name>:<password>`, or Bearer
+    /// `<password>`); the session token is no longer accepted from clients.
+    /// The matched client's name is reported to approval backends and scopes
+    /// their session decisions. Empty (the default) keeps single-token auth.
+    ///
+    /// Skipped during (de)serialisation, like `session_token`.
+    #[serde(default, skip)]
+    pub clients: Vec<ProxyClient>,
 
     /// Reverse proxy credential routes.
     #[serde(default)]
@@ -279,6 +350,7 @@ impl Default for ProxyConfig {
             require_auth: default_require_auth(),
             strict_connect_auth: false,
             session_token: None,
+            clients: Vec::new(),
             routes: Vec::new(),
             oauth_capture: Vec::new(),
             oauth_capture_store_path: None,

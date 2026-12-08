@@ -77,6 +77,12 @@ pub(crate) fn run_proxy(args: ProxyArgs, silent: bool) -> Result<()> {
         proxy_config.session_token = Some(zeroize::Zeroizing::new(pass.clone()));
     }
 
+    // Named clients replace the single proxy credential: each request must
+    // authenticate as one of them, and approvals name the client.
+    if let Some(ref path) = args.clients_file {
+        proxy_config.clients = load_proxy_clients(path)?;
+    }
+
     // Share the same TLS-intercept wiring as the sandboxed path (sets the
     // intercept CA output directory and merges the parent SSL_CERT_FILE).
     apply_tls_intercept_config(&mut proxy_config, &proxy)?;
@@ -191,6 +197,54 @@ pub(crate) fn run_proxy(args: ProxyArgs, silent: bool) -> Result<()> {
     handle.shutdown();
     info!("Proxy server stopped");
     Ok(())
+}
+
+/// Read `--clients-file`: one `name:password` per line, blank lines and `#`
+/// comments ignored. Names and passwords must be unique; any invalid line
+/// fails the command rather than dropping a client.
+fn load_proxy_clients(path: &std::path::Path) -> Result<Vec<nono_proxy::config::ProxyClient>> {
+    let contents = zeroize::Zeroizing::new(std::fs::read_to_string(path).map_err(|e| {
+        NonoError::ConfigParse(format!(
+            "failed to read proxy clients file {}: {e}",
+            path.display()
+        ))
+    })?);
+    parse_proxy_clients(&contents)
+        .map_err(|e| NonoError::ConfigParse(format!("{}: {e}", path.display())))
+}
+
+fn parse_proxy_clients(
+    contents: &str,
+) -> std::result::Result<Vec<nono_proxy::config::ProxyClient>, String> {
+    let mut clients: Vec<nono_proxy::config::ProxyClient> = Vec::new();
+    for (index, line) in contents.lines().enumerate() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let line_no = index.saturating_add(1);
+        let Some((name, password)) = line.split_once(':') else {
+            return Err(format!("line {line_no}: expected name:password"));
+        };
+        let client = nono_proxy::config::ProxyClient::new(
+            name,
+            zeroize::Zeroizing::new(password.to_string()),
+        )
+        .map_err(|e| format!("line {line_no}: {e}"))?;
+        if clients.iter().any(|c| c.name == client.name) {
+            return Err(format!("line {line_no}: duplicate client name {name:?}"));
+        }
+        if clients.iter().any(|c| c.password == client.password) {
+            return Err(format!(
+                "line {line_no}: client {name:?} reuses another client's password"
+            ));
+        }
+        clients.push(client);
+    }
+    if clients.is_empty() {
+        return Err("no proxy clients defined".to_string());
+    }
+    Ok(clients)
 }
 
 /// Load a caller-supplied CA from a cert PEM file and a PKCS#8 key PEM file
@@ -474,6 +528,15 @@ fn print_connection_info(
             "auth disabled (--no-auth): any local process can use this proxy".yellow()
         );
         println!("  proxy URL: http://{}:{}", addr, port);
+    } else if !config.clients.is_empty() {
+        // Each client brings its own password; never print them, and keep the
+        // internal session token to ourselves.
+        let names: Vec<&str> = config.clients.iter().map(|c| c.name.as_str()).collect();
+        println!("  clients:   {}", names.join(", "));
+        println!(
+            "  proxy URL: {}",
+            format!("http://<client>:<password>@{}:{}", addr, port).cyan()
+        );
     } else {
         // The token-bearing URL works with standard clients (Basic auth via
         // userinfo). Surface it directly plus the raw token for Bearer clients.
@@ -501,7 +564,12 @@ fn print_connection_info(
         );
         println!(
             "  {}",
-            "\"always allow/deny\" answers apply to every client until the proxy stops".dimmed()
+            if config.clients.is_empty() {
+                "\"always allow/deny\" answers apply to every client until the proxy stops"
+            } else {
+                "\"always allow/deny\" answers apply to the asking client until the proxy stops"
+            }
+            .dimmed()
         );
     }
 
@@ -544,6 +612,7 @@ mod tests {
         "NONO_TRUST_PROXY_CA",
         "NONO_CREDENTIAL",
         "NONO_PROXY_MAX_CONNECTIONS",
+        "NONO_PROXY_CLIENTS_FILE",
     ];
 
     fn cleared_env() -> EnvVarGuard {
@@ -559,6 +628,59 @@ mod tests {
         let mut argv = vec!["proxy"];
         argv.extend_from_slice(extra);
         ProxyArgs::try_parse_from(argv).expect("parse proxy args")
+    }
+
+    #[test]
+    fn proxy_clients_file_parses_named_passwords() {
+        let clients = parse_proxy_clients(
+            "# shared Xe proxy\n\nt3-code:t3-code-password-0123456789\n  codex:codex-password-0123456789ab  \n",
+        )
+        .expect("valid clients file");
+        let names: Vec<&str> = clients.iter().map(|c| c.name.as_str()).collect();
+        assert_eq!(names, ["t3-code", "codex"]);
+        assert_eq!(clients[1].password.as_str(), "codex-password-0123456789ab");
+        // Debug output never shows a password.
+        assert!(!format!("{clients:?}").contains("password-0123456789"));
+    }
+
+    #[test]
+    fn proxy_clients_file_rejects_unsafe_entries() {
+        for (contents, expected) in [
+            ("", "no proxy clients"),
+            ("# only a comment\n", "no proxy clients"),
+            ("t3-code\n", "line 1: expected name:password"),
+            (
+                "bad name:t3-code-password-0123456789\n",
+                "invalid proxy client name",
+            ),
+            ("t3-code:short\n", "at least 16"),
+            (
+                "t3-code:has space password 0123456789\n",
+                "without whitespace",
+            ),
+            (
+                "t3-code:t3-code-password-0123456789\nt3-code:other-password-0123456789\n",
+                "line 2: duplicate client name",
+            ),
+            (
+                "t3-code:same-password-0123456789\ncodex:same-password-0123456789\n",
+                "line 2: client \"codex\" reuses another client's password",
+            ),
+        ] {
+            let err = parse_proxy_clients(contents).expect_err(contents);
+            assert!(err.contains(expected), "{contents:?}: {err}");
+        }
+    }
+
+    #[test]
+    fn clients_file_conflicts_with_pass_and_no_auth() {
+        let _lock = ENV_LOCK.lock().expect("env lock");
+        let _env = cleared_env();
+        let mut argv = vec!["proxy", "--clients-file", "/tmp/clients", "--pass", "x"];
+        assert!(ProxyArgs::try_parse_from(&argv).is_err());
+        argv.truncate(3);
+        argv.push("--no-auth");
+        assert!(ProxyArgs::try_parse_from(&argv).is_err());
     }
 
     #[test]

@@ -76,6 +76,11 @@ pub enum ApprovalRequest {
         child_pid: u32,
         /// Session identifier
         session_id: String,
+        /// Named client the connection authenticated as, on a standalone
+        /// `nono proxy` shared by several clients with their own passwords
+        /// (`--clients-file`). `None` on a single-token proxy.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        client: Option<String>,
     },
     /// An L7 endpoint approval request from the network proxy.
     Endpoint {

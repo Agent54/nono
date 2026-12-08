@@ -3432,6 +3432,7 @@ mod tests {
             reason: None,
             child_pid: 42,
             session_id: "test-session".into(),
+            client: None,
         };
         std::collections::BTreeMap::from([(
             uuid::Uuid::new_v4(),

@@ -240,6 +240,7 @@ impl Session {
                     in_flight: &self.in_flight,
                     session_id: self.id,
                     client: None,
+                    client_name: None,
                 };
                 let result = handle_connect(
                     &line,
@@ -604,6 +605,7 @@ async fn unsigned_webhook_is_given_only_the_remaining_budget() {
             reason: None,
             child_pid: 0,
             session_id: "test".to_string(),
+            client: None,
         };
         backend.request_unsigned(&request, b"{}", started)
     });

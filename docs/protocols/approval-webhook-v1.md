@@ -172,13 +172,23 @@ Both variants `POST` the same JSON body:
 | `capability_type` | Fields |
 | --- | --- |
 | `capability` | `path`, `access` (`Read`, `Write`, `ReadWrite`) |
-| `network` | `host`, `port`, `protocol`, `resolved_ips` |
+| `network` | `host`, `port`, `protocol`, `resolved_ips`, `client` (omitted when absent) |
 | `endpoint` | `route_id`, `credential_route`, `upstream`, `method`, `path`, `rule_label`, `operation` (nullable) |
 | `command` | `command`, `args`, `caller`, `intercept_rule` |
 | `unix_socket` | `path`, `op` (`connect`, `bind`) |
 
 Receivers MUST ignore request fields they do not recognize, so fields can be
 added within v1.
+
+`client` names the workload behind a `network` request on a standalone
+`nono proxy` shared by several clients (`nono proxy --clients-file`). Each
+client has its own password and authenticates with
+`Proxy-Authorization: Basic <client>:<password>` (proxy URL
+`http://<client>:<password>@host:port`) or `Bearer <password>`; the name is the
+client whose password matched, never a name the request merely claims. The
+field is omitted on a single-token proxy. Session-scoped answers
+(`allow_session` / `deny_session`) are cached per client, so an answer for one
+client never applies to another.
 
 `operation` is set on requests for `aws_auth` routes: the AWS operation name
 (for example `TerminateInstances`), or `"Unknown"` when it could not be

@@ -279,6 +279,7 @@ mod tests {
             reason: None,
             child_pid: 42,
             session_id: "sess-002".to_string(),
+            client: None,
         };
         assert_eq!(net.request_id(), "net-001");
         assert_eq!(net.session_id(), "sess-002");

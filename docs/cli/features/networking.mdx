@@ -474,6 +474,16 @@ The key and cert are validated at startup: a mismatched pair (or an unreadable f
 
 By default the proxy generates a random per-session token; clients authenticate with `Proxy-Authorization` (Basic via the `nono:<token>` userinfo in the printed URL, or Bearer). To use a fixed credential, pass `--pass` (or set `NONO_PROXY_PASS` to keep it out of shell history and process listings).
 
+To share one proxy between several workloads, give each its own password with `--clients-file` (or `NONO_PROXY_CLIENTS_FILE`): one `name:password` line per client, `#` for comments. Names use `A-Z a-z 0-9 . _ -` (up to 64 characters); passwords need at least 16 characters, and names and passwords must be unique.
+
+```text
+# /run/secrets/nono-proxy-clients
+t3-code:7f3c9a...
+codex:b41e02...
+```
+
+Each workload then uses its own credentials, for example `HTTPS_PROXY=http://t3-code:7f3c9a...@proxy:3128`. Every request must authenticate as one of the clients; the session token is no longer accepted. Network approval requests carry the matched client's name (`"client": "t3-code"`), and "Always" answers apply only to the client that got them. `--clients-file` cannot be combined with `--pass` or `--no-auth`. Reverse-proxy credential routes (`http://proxy/<service>/...`) also need the client's `Proxy-Authorization` header in this mode.
+
 `--no-auth` starts an open proxy that accepts every request on the bind address. To fail secure, it is **refused for non-loopback bind addresses** so you can't accidentally expose an open proxy to other hosts, and it is mutually exclusive with `--pass`.
 
 ## Endpoint Filtering

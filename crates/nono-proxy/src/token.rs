@@ -374,6 +374,87 @@ pub fn validate_proxy_auth(header_bytes: &[u8], session_token: &Zeroizing<String
     Err(ProxyError::InvalidToken)
 }
 
+/// The named client a request authenticates as, on a proxy configured with
+/// [`crate::config::ProxyClient`]s.
+///
+/// Reads the same header [`validate_proxy_auth`] checks — the first
+/// `Proxy-Authorization` line — and accepts `Basic <name>:<password>` when
+/// `name` is a configured client and `password` is that client's password, or
+/// `Bearer <password>` matching exactly one client. Passwords are compared in
+/// constant time against every client. Returns `None` for anything else,
+/// including the session token.
+pub fn authenticate_proxy_client<'a>(
+    header_bytes: &[u8],
+    clients: &'a [crate::config::ProxyClient],
+) -> Option<&'a crate::config::ProxyClient> {
+    use base64::Engine;
+    use base64::engine::general_purpose::STANDARD;
+
+    const BEARER_PREFIX: &str = "proxy-authorization: bearer ";
+    const BASIC_PREFIX: &str = "proxy-authorization: basic ";
+
+    let header_str = std::str::from_utf8(header_bytes).ok()?;
+    let line = header_str
+        .lines()
+        .find(|line| line.to_lowercase().starts_with("proxy-authorization:"))?;
+    let lower = line.to_lowercase();
+
+    let (name, password) = if lower.starts_with(BEARER_PREFIX) {
+        (
+            None,
+            Zeroizing::new(line.get(BEARER_PREFIX.len()..)?.trim().to_string()),
+        )
+    } else if lower.starts_with(BASIC_PREFIX) {
+        let encoded = line.get(BASIC_PREFIX.len()..)?.trim();
+        let decoded = Zeroizing::new(STANDARD.decode(encoded).ok()?);
+        let decoded = std::str::from_utf8(&decoded).ok()?;
+        let (name, password) = decoded.split_once(':')?;
+        (Some(name.to_string()), Zeroizing::new(password.to_string()))
+    } else {
+        return None;
+    };
+
+    let mut matched = None;
+    let mut matches = 0usize;
+    for client in clients {
+        // Compare every password so timing does not reveal which client exists.
+        let password_ok = constant_time_eq(password.as_bytes(), client.password.as_bytes());
+        let name_ok = name.as_deref().is_none_or(|name| name == client.name);
+        if password_ok && name_ok {
+            matched = Some(client);
+            matches = matches.saturating_add(1);
+        }
+    }
+    if matches == 1 {
+        matched
+    } else {
+        warn!("Proxy-Authorization does not match a configured proxy client");
+        None
+    }
+}
+
+/// `header_bytes` with every `Proxy-Authorization` line replaced by one
+/// carrying the session token as a Bearer credential.
+///
+/// Used after [`authenticate_proxy_client`] so the downstream CONNECT,
+/// forward, intercept and reverse paths validate the session token exactly as
+/// they do for a single-token proxy.
+#[must_use]
+pub fn with_session_proxy_auth(header_bytes: &[u8], session_token: &Zeroizing<String>) -> Vec<u8> {
+    let mut rewritten = Vec::with_capacity(header_bytes.len());
+    for line in header_bytes.split_inclusive(|&b| b == b'\n') {
+        let is_proxy_auth = line.len() >= "proxy-authorization:".len()
+            && line[.."proxy-authorization:".len()].eq_ignore_ascii_case(b"proxy-authorization:");
+        if !is_proxy_auth {
+            rewritten.extend_from_slice(line);
+        }
+    }
+    rewritten.extend_from_slice(b"Proxy-Authorization: Bearer ");
+    rewritten.extend_from_slice(session_token.as_bytes());
+    rewritten.extend_from_slice(b"\r\n");
+    rewritten
+}
+
 /// Validate Basic auth where the password is the session token.
 ///
 /// Expected format: base64("username:token"). The username is ignored;
@@ -803,6 +884,98 @@ mod tests {
         let encoded = STANDARD.encode("whatever:abc123");
         let header = format!("Proxy-Authorization: Basic {}\r\n\r\n", encoded);
         assert!(validate_proxy_auth(header.as_bytes(), &token).is_ok());
+    }
+
+    fn basic_header(userinfo: &str) -> String {
+        use base64::Engine;
+        use base64::engine::general_purpose::STANDARD;
+        format!(
+            "Host: example.com\r\nProxy-Authorization: Basic {}\r\n\r\n",
+            STANDARD.encode(userinfo)
+        )
+    }
+
+    const T3_PASS: &str = "t3-code-password-0123456789";
+    const CODEX_PASS: &str = "codex-password-0123456789ab";
+
+    fn clients() -> Vec<crate::config::ProxyClient> {
+        vec![
+            crate::config::ProxyClient::new("t3-code", Zeroizing::new(T3_PASS.to_string()))
+                .unwrap(),
+            crate::config::ProxyClient::new("codex", Zeroizing::new(CODEX_PASS.to_string()))
+                .unwrap(),
+        ]
+    }
+
+    fn client_name(header: &str) -> Option<String> {
+        let clients = clients();
+        authenticate_proxy_client(header.as_bytes(), &clients).map(|c| c.name.clone())
+    }
+
+    #[test]
+    fn authenticate_proxy_client_matches_name_and_its_own_password() {
+        assert_eq!(
+            client_name(&basic_header(&format!("t3-code:{T3_PASS}"))).as_deref(),
+            Some("t3-code")
+        );
+        assert_eq!(
+            client_name(&basic_header(&format!("codex:{CODEX_PASS}"))).as_deref(),
+            Some("codex")
+        );
+        // Bearer carries no name: the password alone selects the client.
+        assert_eq!(
+            client_name(&format!("Proxy-Authorization: Bearer {CODEX_PASS}\r\n\r\n")).as_deref(),
+            Some("codex")
+        );
+        let upper = basic_header(&format!("t3-code:{T3_PASS}"))
+            .replace("Proxy-Authorization", "PROXY-AUTHORIZATION");
+        assert_eq!(client_name(&upper).as_deref(), Some("t3-code"));
+    }
+
+    #[test]
+    fn authenticate_proxy_client_rejects_borrowed_or_unknown_credentials() {
+        for header in [
+            // A client cannot claim another client's name with its own password.
+            basic_header(&format!("codex:{T3_PASS}")),
+            basic_header(&format!("t3-code:{CODEX_PASS}")),
+            basic_header(&format!("nono:{T3_PASS}")),
+            basic_header("t3-code:wrong-password-0123456789"),
+            basic_header(&format!("unknown:{T3_PASS}")),
+            basic_header("no-colon"),
+            "Proxy-Authorization: Bearer wrong-password-0123456789\r\n\r\n".to_string(),
+            "Proxy-Authorization: Basic %%%not-base64\r\n\r\n".to_string(),
+            "Proxy-Authorization: Digest x\r\n\r\n".to_string(),
+            "Host: example.com\r\n\r\n".to_string(),
+            // Only the first Proxy-Authorization line counts, as for validate_proxy_auth.
+            format!(
+                "Proxy-Authorization: Bearer wrong-password-0123456789\r\n{}",
+                basic_header(&format!("t3-code:{T3_PASS}"))
+            ),
+        ] {
+            assert_eq!(client_name(&header), None, "{header:?}");
+        }
+    }
+
+    #[test]
+    fn with_session_proxy_auth_replaces_client_credentials() {
+        use base64::Engine;
+        use base64::engine::general_purpose::STANDARD;
+        let session = Zeroizing::new("session-token".to_string());
+        let creds = STANDARD.encode(format!("t3-code:{T3_PASS}"));
+        let header = format!(
+            "Host: example.com\r\nProxy-Authorization: Basic {creds}\r\n\
+             proxy-authorization: Basic second\r\nAccept: */*\r\n"
+        );
+        let rewritten = with_session_proxy_auth(header.as_bytes(), &session);
+        let text = String::from_utf8(rewritten.clone()).unwrap();
+        assert!(
+            !text.contains(&creds) && !text.contains("second"),
+            "{text:?}"
+        );
+        assert!(text.starts_with("Host: example.com\r\n"), "{text:?}");
+        assert!(text.contains("Accept: */*\r\n"), "{text:?}");
+        assert_eq!(text.matches("Proxy-Authorization").count(), 1, "{text:?}");
+        assert!(validate_proxy_auth(&rewritten, &session).is_ok());
     }
 
     #[test]

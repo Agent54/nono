@@ -1846,6 +1846,7 @@ mod tests {
             reason: None,
             child_pid: 0,
             session_id: "test".to_string(),
+            client: None,
         }
     }
 

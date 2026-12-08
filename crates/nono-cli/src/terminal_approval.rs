@@ -127,9 +127,13 @@ impl TerminalApproval {
                 port,
                 protocol,
                 reason,
+                client,
                 ..
             } => {
                 prompt_line!("[nono] A connection through the nono proxy needs approval:");
+                if let Some(c) = client {
+                    prompt_line!("[nono]   Client:   {}", sanitize_for_terminal(c));
+                }
                 prompt_line!("[nono]   Host:     {}", sanitize_for_terminal(host));
                 prompt_line!("[nono]   Port:     {port}");
                 prompt_line!("[nono]   Protocol: {protocol}");
@@ -542,6 +546,7 @@ mod tests {
             reason: None,
             child_pid: 42,
             session_id: "sess-001".to_string(),
+            client: None,
         };
         let lines = backend_query_lines("hook\x1b[2J", &hostile, Duration::from_secs(5));
         let denied = backend_decision_line(
@@ -606,6 +611,7 @@ mod tests {
             reason: Some("fetch credentials".to_string()),
             child_pid: 42,
             session_id: "sess-001".to_string(),
+            client: None,
         }
     }
 
