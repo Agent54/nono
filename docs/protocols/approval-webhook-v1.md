@@ -384,6 +384,36 @@ is sent, never its arguments.
   user profile; it must be a valid name that does not shadow a built-in.
 - A non-`2xx` status, invalid JSON, or a timeout saves nothing.
 
+### Restart offer
+
+After a live review saves new grants, nono asks whether to restart the
+running command, since a running sandbox cannot gain them. At most one offer
+is open per session; it waits without a time limit and is abandoned (the
+connection closes) when the command exits.
+
+```json
+{
+  "backend": "dialog",
+  "request": {
+    "capability_type": "restart_offer",
+    "request_id": "01a2…",
+    "session_id": "a8eaf175…",
+    "command": "opencode",
+    "profile": "opencode",
+    "reason": "the profile changed since the command started; restart to apply it"
+  }
+}
+```
+
+Answer `{ "decision": "granted" }` (or `restart`) to restart: nono sends
+SIGTERM to the command's process group, SIGKILL after 5 seconds, finishes the
+session, and starts `nono` again with the same arguments, which loads the
+updated profile. Any other answer leaves the command running.
+
+Separately, when the command fails on its own (exit code 1 to 128, not
+Ctrl-C or a signal) after a review saved new grants in that session, nono
+restarts it without asking, at most 3 times in a row.
+
 ## Signed variant
 
 ### Authentication

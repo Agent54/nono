@@ -47,20 +47,24 @@ enum ItemAction {
     Skip,
 }
 
+/// What each choice means, shown under the key help in the selector. The
+/// web review uses the same three names.
+const REVIEW_CHOICE_LEGEND: &str = "grant: save to profile, allowed from next run  ·  not now: stays denied, asked again next time  ·  never ask: stays denied, not suggested again";
+
 impl ItemAction {
     fn cycle(self) -> Self {
         match self {
-            Self::Grant => Self::Suppress,
-            Self::Suppress => Self::Skip,
-            Self::Skip => Self::Grant,
+            Self::Grant => Self::Skip,
+            Self::Skip => Self::Suppress,
+            Self::Suppress => Self::Grant,
         }
     }
 
     fn padded_label(self) -> &'static str {
         match self {
-            Self::Grant => "grant   ",
-            Self::Suppress => "suppress",
-            Self::Skip => "skip    ",
+            Self::Grant => "grant    ",
+            Self::Skip => "not now  ",
+            Self::Suppress => "never ask",
         }
     }
 }
@@ -115,8 +119,8 @@ impl UrlItemAction {
 
     fn padded_label(self) -> &'static str {
         match self {
-            Self::Grant => "grant   ",
-            Self::Skip => "skip    ",
+            Self::Grant => "grant    ",
+            Self::Skip => "not now  ",
         }
     }
 }
@@ -1043,7 +1047,7 @@ fn prompt_profile_save_choice(
     loop {
         let prompt = match (existing_profile, can_suppress) {
             (Some(name), true) => format!(
-                "Update user profile '{}' with suggestions? [g] grant / [s] suppress / [Enter] skip: ",
+                "Update user profile '{}' with suggestions? [g] grant / [s] never ask again / [Enter] not now: ",
                 name
             ),
             (Some(name), false) => format!(
@@ -1051,7 +1055,7 @@ fn prompt_profile_save_choice(
                 name
             ),
             (None, true) => {
-                "Save suggestions to a user profile? [g] grant / [s] suppress / [Enter] skip: "
+                "Save suggestions to a user profile? [g] grant / [s] never ask again / [Enter] not now: "
                     .to_string()
             }
             (None, false) => {
@@ -1067,9 +1071,9 @@ fn prompt_profile_save_choice(
         }
 
         let help = if can_suppress {
-            "Enter g to grant, s to suppress, or press Enter to skip."
+            "Enter g to grant (saved, allowed from next run), s to never ask again (stays denied, not suggested again), or press Enter for not now (stays denied, asked again next time)."
         } else {
-            "Enter g to save, or press Enter to skip."
+            "Enter g to save, or press Enter for not now."
         };
         prompt_println(&format!("{}", help.red()));
     }
@@ -1349,7 +1353,7 @@ fn print_suppression_save_note(patch: &profile::Profile) {
     }
 
     prompt_println(&format!(
-        "  ({} path suggestion{} suppressed; access is still denied)",
+        "  ({} path{} set to never ask: still denied, no longer suggested; remove from filesystem.suppress_save_prompt to undo)",
         count,
         if count == 1 { "" } else { "s" }
     ));
@@ -1415,7 +1419,7 @@ pub(crate) fn print_patch_preview(patch: &profile::Profile) {
         }
         prompt_println("");
         prompt_println(
-            "[nono] Choose suppress to keep denying all listed paths and stop future save suggestions.",
+            "[nono] \"Never ask again\" keeps all listed paths denied and stops suggesting them; \"not now\" keeps them denied and asks again next time.",
         );
         prompt_println("[nono] CLI equivalent for one path: --suppress-save-prompt PATH");
     }
@@ -1813,7 +1817,7 @@ fn render_denial_selector(
     if input_armed {
         tty_ln!(
             "  {}",
-            "↑/↓ move  ·  Space cycle  ·  a grant-all  ·  d deny-all  ·  Enter confirm  ·  Esc cancel"
+            "↑/↓ move  ·  Space change  ·  a grant all  ·  d never ask for all  ·  Enter save  ·  Esc cancel (nothing saved)"
                 .dimmed()
         );
     } else {
@@ -1822,6 +1826,7 @@ fn render_denial_selector(
             "Input enables in 1 second · early keys ignored".dimmed()
         );
     }
+    tty_ln!("  {}", REVIEW_CHOICE_LEGEND.dimmed());
     tty_ln!("");
 
     for (offset, item) in items[start..end].iter().enumerate() {
