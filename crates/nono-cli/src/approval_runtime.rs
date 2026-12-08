@@ -542,7 +542,12 @@ impl WebhookApproval {
     /// identities speaks this (`docs/protocols/approval-webhook-v1.md`).
     /// The request gets only what is left of this backend's timeout, both as
     /// its HTTP timeout and as the server hold hint.
-    fn request_unsigned(&self, body: &[u8], started: Instant) -> Result<ApprovalDecision> {
+    fn request_unsigned(
+        &self,
+        request: &ApprovalRequest,
+        body: &[u8],
+        started: Instant,
+    ) -> Result<ApprovalDecision> {
         // Checked here as well as on entry: the status notice before this can
         // block on a redirected stderr while the session ends.
         if let Some(cancelled) = cancelled_decision() {
@@ -575,7 +580,42 @@ impl WebhookApproval {
         if !(200..300).contains(&status) {
             return Ok(self.http_status_denial(status, started.elapsed()));
         }
-        self.parse_response(&response_body)
+        let decision = self.parse_response(&response_body)?;
+        if decision.is_granted() {
+            self.apply_path_approval(request, &response_body);
+        }
+        Ok(decision)
+    }
+
+    /// A granting answer to a network approval may also ask nono to inspect
+    /// the host from the next run and approve per method+path
+    /// (`"path_approval": "first_segment" | "two_segments" | "exact_path"`).
+    /// Saving it never changes this decision; a failure is only logged.
+    fn apply_path_approval(&self, request: &ApprovalRequest, body: &str) {
+        #[derive(Deserialize)]
+        struct Extra {
+            #[serde(default)]
+            path_approval: Option<String>,
+        }
+        let ApprovalRequest::Network { host, port, .. } = request else {
+            return;
+        };
+        let Some(value) = serde_json::from_str::<Extra>(body)
+            .ok()
+            .and_then(|extra| extra.path_approval)
+        else {
+            return;
+        };
+        let Some(scope) = crate::profile_save_runtime::PathApprovalScope::parse(&value) else {
+            tracing::warn!(
+                "approval webhook '{}' sent unknown path_approval '{value}'; ignored",
+                self.name
+            );
+            return;
+        };
+        if let Err(e) = crate::profile_save_runtime::save_path_approval(host, *port, scope) {
+            tracing::warn!("path approval for {host}:{port} not saved: {e}");
+        }
     }
 
     /// Signed contract (`docs/protocols/approval-webhook-v1.md`): submit, then
@@ -806,7 +846,7 @@ impl ApprovalBackend for WebhookApproval {
                 crate::terminal_approval::announce_backend_query(&self.name, request, self.timeout)
             });
         let decision = match &self.platform {
-            None => self.request_unsigned(&body, started),
+            None => self.request_unsigned(request, &body, started),
             Some(state) => self.drive_platform_approval(
                 request.request_id(),
                 &body,
@@ -1796,6 +1836,19 @@ mod tests {
         ));
     }
 
+    fn test_network_request() -> ApprovalRequest {
+        ApprovalRequest::Network {
+            request_id: "req-test".to_string(),
+            host: "example.com".to_string(),
+            port: 443,
+            protocol: "tcp".to_string(),
+            resolved_ips: Vec::new(),
+            reason: None,
+            child_pid: 0,
+            session_id: "test".to_string(),
+        }
+    }
+
     fn test_webhook(timeout: Duration) -> WebhookApproval {
         WebhookApproval {
             name: "security-review".to_string(),
@@ -1815,7 +1868,9 @@ mod tests {
             .checked_sub(Duration::from_secs(2))
             .unwrap_or_else(Instant::now);
         assert!(matches!(
-            backend.request_unsigned(b"{}", started).unwrap(),
+            backend
+                .request_unsigned(&test_network_request(), b"{}", started)
+                .unwrap(),
             ApprovalDecision::Timeout
         ));
         // An initial notice cannot consume time after the query deadline.
@@ -1828,7 +1883,9 @@ mod tests {
     fn completion_notices_have_a_fresh_deadline_after_the_query_expires() {
         let backend = test_webhook(Duration::from_secs(1));
         let started = Instant::now().checked_sub(Duration::from_secs(2)).unwrap();
-        let timeout = backend.request_unsigned(b"{}", started).unwrap();
+        let timeout = backend
+            .request_unsigned(&test_network_request(), b"{}", started)
+            .unwrap();
         for decision in [
             timeout,
             ApprovalDecision::Granted,
@@ -1928,7 +1985,11 @@ mod tests {
         // Unsigned send: cancelled after entry (during the status notice), so
         // the POST is never started.
         let decision = with_approval_cancellation(Arc::new(AtomicBool::new(true)), || {
-            test_webhook(Duration::from_secs(5)).request_unsigned(b"{}", Instant::now())
+            test_webhook(Duration::from_secs(5)).request_unsigned(
+                &test_network_request(),
+                b"{}",
+                Instant::now(),
+            )
         })
         .unwrap();
         assert!(is_cancellation(&decision), "{decision:?}");

@@ -594,7 +594,19 @@ async fn unsigned_webhook_is_given_only_the_remaining_budget() {
     let started = Instant::now()
         .checked_sub(DEADLINE - Duration::from_secs(3))
         .unwrap();
-    let query = tokio::task::spawn_blocking(move || backend.request_unsigned(b"{}", started));
+    let query = tokio::task::spawn_blocking(move || {
+        let request = ApprovalRequest::Network {
+            request_id: "req-budget".to_string(),
+            host: "example.com".to_string(),
+            port: 443,
+            protocol: "tcp".to_string(),
+            resolved_ips: Vec::new(),
+            reason: None,
+            child_pid: 0,
+            session_id: "test".to_string(),
+        };
+        backend.request_unsigned(&request, b"{}", started)
+    });
     let request = webhook.next().await;
     let hint: u64 = request.headers["x-nono-timeout-secs"].parse().unwrap();
     assert!(

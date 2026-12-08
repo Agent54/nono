@@ -264,6 +264,37 @@ therefore a denial. A non-`2xx` status is a denial whose reason names the
 status and the elapsed time. The connection stays open until the endpoint
 answers or `timeout_secs` elapses.
 
+### Allow a host, then ask per path
+
+A granting answer to a `network` request for port 443 may add
+`"path_approval"`:
+
+```json
+{ "decision": "granted", "path_approval": "two_segments" }
+```
+
+The current connection is allowed once, as a plain tunnel. nono also saves
+the host to the session's user profile as an `allow_domain` entry whose
+`endpoint_policy` asks the approval backend for each request, so from the
+next run nono inspects that host's HTTPS and sends `endpoint` requests with
+the method and path. The value picks how far one "always" answer reaches:
+
+| `path_approval` | Policy saved | One answer covers |
+| --- | --- | --- |
+| `two_segments` | approve `/*/*/**`, default approve | a method under `/<a>/<b>/**` |
+| `first_segment` | approve `/*/**`, default approve | a method under `/<a>/**` |
+| `exact_path` | default approve | that method and path only |
+
+nono builds the policy itself and only for the requested host; the answer
+cannot name other hosts or rules. A plain hostname is required (no IP
+literal or wildcard), and a saved entry replaces earlier `allow_domain`
+entries for the same domain. Saving counts as a profile change, so the live
+review sends a restart offer. Programs must trust nono's session CA
+(`SSL_CERT_FILE`, `NODE_EXTRA_CA_CERTS`, `REQUESTS_CA_BUNDLE`,
+`CURL_CA_BUNDLE`, `GIT_SSL_CAINFO`, `AWS_CA_BUNDLE`); one that does not will
+fail TLS to that host. An unknown value is ignored; a failed save is logged
+and never changes the decision.
+
 ### CONNECT grant scope and local caching
 
 An ordinary `granted` / `allow` response (`ApprovalDecision::Granted`) authorizes
@@ -342,20 +373,31 @@ sandboxed action, so the backend's `timeout_secs` (meant for approvals) does
 not apply. When nono is waiting on one after the command exited, the first
 Ctrl-C skips it (nothing is saved) and a second Ctrl-C quits at once.
 
-On macOS the review also runs while the command is still in the foreground:
-about two seconds after new denials stop arriving, the new items are sent as
-one review with `"live": true`. Grants are saved to the profile right away and
-apply from the next run, because a running Seatbelt sandbox cannot be widened.
-Each item is sent once per session; the review at exit only lists items no
-earlier review has sent.
+The review also runs while the command is still in the foreground: about two
+seconds after new denials stop arriving, the new items are sent as one review
+with `"live": true`. Grants are saved to the profile right away and apply from
+the next run, because a running sandbox cannot be widened (see the restart
+offer below). Each item is sent once per session; the review at exit only
+lists items no earlier review has sent.
+
+Where denials come from differs by platform. On macOS nono reads the
+session's Seatbelt denials from the unified log, so every denied operation is
+seen. On Linux, Landlock leaves no record nono can read, so when a review
+webhook is configured nono also watches file opens (seccomp user
+notification): an open outside the granted set fails with `EACCES`, as it
+would under Landlock alone, and is recorded for the review. Other denied
+filesystem operations on Linux (creating a directory, removing, renaming,
+executing) are not seen. On WSL2, which has no seccomp user notification,
+nono prints a warning and no file denials reach the review.
 
 `kind` is `path`, `seatbelt_rule`, `url_origin`, `url_localhost` or `port`.
 `suggested_grant` is the profile field the grant goes to (`allow`, `read`,
 `write`, their `_file` forms, `unsafe_macos_seatbelt_rules`,
 `open_urls.allow_origins`, `open_urls.allow_localhost`, `network.open_port`).
 A `port` item (`localhost:<port>`) comes from the command's own output, such
-as `connect EPERM 127.0.0.1:4096`: macOS does not log refused local-port
-connections, so these are only found when the command runs in a terminal. `profile` is where the
+as `connect EPERM 127.0.0.1:4096`: neither macOS nor Linux records refused
+local-port connections, so these are only found when the command runs in a
+terminal. `profile` is where the
 grants are saved unless the response names another one; only the program name
 is sent, never its arguments.
 
@@ -386,8 +428,10 @@ is sent, never its arguments.
 
 ### Restart offer
 
-After a live review saves new grants, nono asks whether to restart the
-running command, since a running sandbox cannot gain them. At most one offer
+Whenever the profile changes while the command runs (a live review saved
+grants, or a network approval saved a `path_approval` policy), nono asks
+whether to restart the running command, since a running sandbox cannot gain
+them. This works the same on macOS and Linux. At most one offer
 is open per session; it waits without a time limit and is abandoned (the
 connection closes) when the command exits.
 

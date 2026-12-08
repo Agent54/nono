@@ -620,6 +620,142 @@ fn build_review_patch(offer: &ProfileSaveOffer<'_>) -> Result<Option<profile::Pr
     Ok(combined)
 }
 
+/// What runtime saves (outside the exit review) need to know about the
+/// session: the command and the profile it was started with.
+struct SaveContext {
+    command: Vec<std::ffi::OsString>,
+    compared_profile: Option<String>,
+}
+
+static SAVE_CONTEXT: std::sync::OnceLock<SaveContext> = std::sync::OnceLock::new();
+
+/// Serializes profile read-modify-write between the live review and
+/// approval answers that save to the profile.
+static PROFILE_WRITE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// Record the session's command and profile for saves made while it runs.
+pub(crate) fn set_save_context(command: &[std::ffi::OsString], compared_profile: Option<&str>) {
+    let _ = SAVE_CONTEXT.set(SaveContext {
+        command: command.to_vec(),
+        compared_profile: compared_profile.map(str::to_string),
+    });
+}
+
+/// How finely path approvals are scoped for a host the reviewer chose to
+/// "allow, then ask per path".
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PathApprovalScope {
+    /// One answer covers a method under the first path segment (`/repo/**`).
+    FirstSegment,
+    /// One answer covers a method under the first two segments (`/org/repo/**`).
+    TwoSegments,
+    /// Every distinct method and path asks.
+    ExactPath,
+}
+
+impl PathApprovalScope {
+    pub(crate) fn parse(value: &str) -> Option<Self> {
+        match value {
+            "first_segment" => Some(Self::FirstSegment),
+            "two_segments" => Some(Self::TwoSegments),
+            "exact_path" => Some(Self::ExactPath),
+            _ => None,
+        }
+    }
+
+    fn policy(self) -> profile::AllowDomainEndpointPolicy {
+        let rule = |path: &str| nono_proxy::config::EndpointPolicyRule {
+            method: "*".to_string(),
+            path: path.into(),
+            backend: None,
+            reason: Some("path approval chosen in the approval UI".to_string()),
+            timeout_secs: None,
+            operations: None,
+        };
+        profile::AllowDomainEndpointPolicy {
+            // Anything a rule does not match asks for its exact method+path.
+            default: Some(nono_proxy::config::EndpointPolicyDefault {
+                decision: nono_proxy::config::EndpointPolicyDecision::Approve,
+                backend: None,
+                timeout_secs: None,
+            }),
+            deny: Vec::new(),
+            approve: match self {
+                Self::FirstSegment => vec![rule("/*/**")],
+                Self::TwoSegments => vec![rule("/*/*/**")],
+                Self::ExactPath => Vec::new(),
+            },
+            allow: Vec::new(),
+        }
+    }
+}
+
+/// A plain DNS hostname: ASCII letters, digits, `-` and `.`, at least one
+/// dot, no empty labels. Wildcards and IP literals are refused.
+fn plain_hostname(host: &str) -> Option<String> {
+    let host = host.trim_end_matches('.').to_ascii_lowercase();
+    let valid = !host.is_empty()
+        && host.len() <= 253
+        && host.contains('.')
+        && host.parse::<std::net::IpAddr>().is_err()
+        && host.split('.').all(|label| {
+            !label.is_empty()
+                && label.len() <= 63
+                && !label.starts_with('-')
+                && !label.ends_with('-')
+                && label
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        });
+    valid.then_some(host)
+}
+
+/// Save "allow `host`, ask per path" to the session's profile: an
+/// `allow_domain` entry whose endpoint policy asks the approval backend for
+/// each method+path, scoped as chosen. It applies from the next run (the
+/// live review then offers a restart). Only HTTPS on port 443 can be
+/// inspected; nono builds the policy itself, so the backend only picks the
+/// scope, never the rules or the host.
+pub(crate) fn save_path_approval(host: &str, port: u16, scope: PathApprovalScope) -> Result<()> {
+    if port != 443 {
+        return Err(NonoError::ConfigParse(format!(
+            "path approval needs HTTPS on port 443, not port {port}"
+        )));
+    }
+    let domain = plain_hostname(host).ok_or_else(|| {
+        NonoError::ConfigParse(format!("path approval: '{host}' is not a plain hostname"))
+    })?;
+    let context = SAVE_CONTEXT.get().ok_or_else(|| {
+        NonoError::ConfigParse("path approval: no session to save to".to_string())
+    })?;
+    let cmd_name = command_name(&context.command)?;
+    let compared = context.compared_profile.as_deref();
+    let profile_name = compared
+        .filter(|name| profile::is_valid_profile_name(name) && profile::is_user_override(name))
+        .map(str::to_string)
+        .or_else(|| suggested_run_profile_name(compared, &cmd_name))
+        .ok_or_else(|| {
+            NonoError::ConfigParse("path approval: no user profile to save to".to_string())
+        })?;
+
+    let mut patch = profile::Profile::default();
+    patch.network.allow_domain = vec![profile::AllowDomainEntry::WithEndpoints {
+        domain: domain.clone(),
+        endpoints: Vec::new(),
+        endpoint_policy: Some(scope.policy()),
+    }];
+
+    let _guard = PROFILE_WRITE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let prepared = prepare_profile_save_from_patch(&patch, &cmd_name, &profile_name, compared)?;
+    write_profile(&prepared)?;
+    crate::restart::note_profile_updated();
+    tracing::info!(
+        "saved path approval for {domain} ({scope:?}) to {}; it applies from the next run",
+        prepared.profile_path.display()
+    );
+    Ok(())
+}
+
 /// `capability_type` of the request asking whether to restart a running
 /// command so grants saved during the session take effect.
 const RESTART_OFFER_CAPABILITY_TYPE: &str = "restart_offer";
@@ -805,6 +941,7 @@ pub(crate) fn review_via_webhook(
         },
     };
 
+    let guard = PROFILE_WRITE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let prepared = prepare_profile_save_from_patch(
         &combined_patch,
         &cmd_name,
@@ -812,6 +949,7 @@ pub(crate) fn review_via_webhook(
         offer.compared_profile,
     )?;
     write_profile(&prepared)?;
+    drop(guard);
     if !patch_is_suppression_only(&combined_patch) {
         crate::restart::note_profile_updated();
     }
@@ -2535,6 +2673,16 @@ pub(crate) fn merge_profile_patch(profile: &mut profile::Profile, patch: &profil
             profile.network.open_port.push(*port);
         }
     }
+
+    // A saved domain entry replaces earlier entries for the same domain, so
+    // choosing path approval for a host drops a plain allow for it.
+    for entry in &patch.network.allow_domain {
+        profile
+            .network
+            .allow_domain
+            .retain(|existing| !existing.domain().eq_ignore_ascii_case(entry.domain()));
+        profile.network.allow_domain.push(entry.clone());
+    }
 }
 
 /// The local port of a Seatbelt `network-outbound` / `network-bind` denial
@@ -2690,6 +2838,63 @@ mod tests {
             fetch failed: getaddrinfo ENOTFOUND example.com:443\n\
             connected to 127.0.0.1:5000\n";
         assert_eq!(localhost_port_denials(output), vec![3000, 4096, 8080]);
+    }
+
+    #[test]
+    fn path_approval_accepts_only_plain_hostnames() {
+        assert_eq!(
+            plain_hostname("API.GitHub.com."),
+            Some("api.github.com".to_string())
+        );
+        for bad in [
+            "",
+            "localhost",
+            "*.github.com",
+            "1.2.3.4",
+            "a..b",
+            "-a.com",
+            "a b.com",
+            "[::1]",
+        ] {
+            assert_eq!(plain_hostname(bad), None, "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn path_approval_policy_scopes() {
+        let first = PathApprovalScope::FirstSegment.policy().to_proxy();
+        assert_eq!(first.approve.len(), 1);
+        assert_eq!(first.approve[0].path, "/*/**");
+        assert_eq!(
+            first.default.decision,
+            nono_proxy::config::EndpointPolicyDecision::Approve
+        );
+        assert!(first.deny.is_empty() && first.allow.is_empty());
+        assert_eq!(
+            PathApprovalScope::TwoSegments.policy().to_proxy().approve[0].path,
+            "/*/*/**"
+        );
+        assert!(PathApprovalScope::ExactPath.policy().approve.is_empty());
+        assert_eq!(PathApprovalScope::parse("bogus"), None);
+    }
+
+    #[test]
+    fn saved_domain_entry_replaces_earlier_entries_for_that_domain() {
+        let mut existing = profile::Profile::default();
+        existing.network.allow_domain = vec![
+            profile::AllowDomainEntry::Plain("Example.com".to_string()),
+            profile::AllowDomainEntry::Plain("other.com".to_string()),
+        ];
+        let mut patch = profile::Profile::default();
+        patch.network.allow_domain = vec![profile::AllowDomainEntry::WithEndpoints {
+            domain: "example.com".to_string(),
+            endpoints: Vec::new(),
+            endpoint_policy: Some(PathApprovalScope::ExactPath.policy()),
+        }];
+        merge_profile_patch(&mut existing, &patch);
+        assert_eq!(existing.network.allow_domain.len(), 2);
+        assert_eq!(existing.network.allow_domain[0].domain(), "other.com");
+        assert!(existing.network.allow_domain[1].has_endpoint_restrictions());
     }
 
     #[test]

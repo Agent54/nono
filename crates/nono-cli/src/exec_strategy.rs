@@ -246,13 +246,19 @@ pub struct SeccompPolicy {
     /// Intercept openat/openat2 so the supervisor can inject a writable fd for
     /// NVIDIA driver thread-name writes to `/proc/<tgid>/task/<tid>/comm`.
     pub proc_comm_notify: bool,
+    /// Intercept openat/openat2 so opens outside the granted set are denied
+    /// by the supervisor and recorded for the denied-paths review. Landlock
+    /// denies without leaving any record nono can read, so without this a
+    /// review webhook would never hear about a denied file. Set when a review
+    /// webhook is configured; not a profile field.
+    pub record_denied_opens: bool,
 }
 
 #[cfg(target_os = "linux")]
 impl SeccompPolicy {
     /// Whether to install and receive an openat seccomp-notify fd.
     pub fn needs_openat_notify(self) -> bool {
-        self.capability_elevation || self.proc_comm_notify
+        self.capability_elevation || self.proc_comm_notify || self.record_denied_opens
     }
 
     /// Whether to install and receive a connect/bind seccomp-notify fd.
@@ -1729,25 +1735,43 @@ pub fn execute_supervised<F: FnMut(i32) -> bool>(
                 None
             };
 
-            // Set once the command has been reaped; the live review's restart
-            // never signals the pid after that.
+            // Approval answers that save to the profile (path approval for a
+            // host) need to know which command and profile this session is.
+            crate::profile_save_runtime::set_save_context(config.command, config.profile_save_base);
+
+            // Set once the command has been reaped; a restart never signals
+            // the pid after that.
             let child_done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
 
             // With a review webhook, denials are reviewed while the command
-            // runs instead of only after it exits.
-            #[cfg(target_os = "macos")]
-            let live_review = match (config.denial_review, sandbox_log_collector.as_ref()) {
-                (Some(webhook), Some(collector)) if !config.no_diagnostics => {
+            // runs instead of only after it exits, and whenever the profile
+            // changes the reviewer is offered a restart that applies it.
+            let live_review = match config.denial_review {
+                Some(webhook) if !config.no_diagnostics => {
+                    let session_id = pty_session_id
+                        .or_else(|| supervisor.map(|s| s.session_id))
+                        .map(str::to_string);
+                    crate::restart_offer::start(crate::restart_offer::RestartOfferContext {
+                        webhook: webhook.clone(),
+                        session_id: session_id.clone(),
+                        command: config.command.to_vec(),
+                        profile: config.profile_save_base.map(str::to_string),
+                        child_pid: child.as_raw(),
+                        child_done: std::sync::Arc::clone(&child_done),
+                    });
                     crate::live_review::LiveReview::start(crate::live_review::LiveReviewContext {
                         webhook: webhook.clone(),
-                        violations: collector.live(),
+                        #[cfg(target_os = "macos")]
+                        violations: sandbox_log_collector
+                            .as_ref()
+                            .map(crate::sandbox_log::SandboxLogCollector::live),
                         caps: config.caps.clone(),
                         command: config.command.to_vec(),
                         compared_profile: config.profile_save_base.map(str::to_string),
                         ignored_denial_paths: config.ignored_denial_paths.to_vec(),
+                        #[cfg(target_os = "macos")]
                         suppressed_operations: config.suppressed_system_service_operations.to_vec(),
-                        session_id: supervisor.map(|s| s.session_id.to_string()),
-                        child_pid: child.as_raw(),
+                        session_id,
                         child_done: std::sync::Arc::clone(&child_done),
                     })
                 }
@@ -1966,12 +1990,7 @@ pub fn execute_supervised<F: FnMut(i32) -> bool>(
             #[cfg(target_os = "macos")]
             let (sandbox_violations, mediated_violations) =
                 (collected_violations.agent, collected_violations.mediated);
-            #[cfg(target_os = "macos")]
             let live_reviewed = live_review.map(crate::live_review::LiveReview::finish);
-            #[cfg(not(target_os = "macos"))]
-            let live_reviewed: Option<
-                std::sync::Arc<std::sync::Mutex<std::collections::BTreeSet<String>>>,
-            > = None;
             #[cfg(not(target_os = "macos"))]
             let (sandbox_violations, mediated_violations): (
                 Vec<nono::SandboxViolation>,
@@ -4707,10 +4726,29 @@ fn clear_close_on_exec(fd: i32) -> Result<()> {
     Ok(())
 }
 
+/// Copy of the denials the supervisor has recorded so far, readable while
+/// the command still runs (the supervisor hands its own list over only once
+/// the command exits). A nono process runs one session; a restart execs a
+/// fresh process.
+static LIVE_DENIALS: std::sync::Mutex<Vec<DenialRecord>> = std::sync::Mutex::new(Vec::new());
+
 pub(super) fn record_denial(denials: &mut Vec<DenialRecord>, record: DenialRecord) {
     if denials.len() < MAX_DENIAL_RECORDS {
+        let mut live = LIVE_DENIALS.lock().unwrap_or_else(|e| e.into_inner());
+        if live.len() < MAX_DENIAL_RECORDS && !live.contains(&record) {
+            live.push(record.clone());
+        }
+        drop(live);
         denials.push(record);
     }
+}
+
+/// The denials the supervisor has recorded so far in this session.
+pub(crate) fn live_denials() -> Vec<DenialRecord> {
+    LIVE_DENIALS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone()
 }
 
 /// Push a URL denial record to the vec, capping at MAX_DENIAL_RECORDS.
@@ -5474,6 +5512,7 @@ mod tests {
                 proxy_fallback: false,
                 af_unix_mediation: false,
                 proc_comm_notify: false,
+                record_denied_opens: false,
             }
             .child_requires_dumpable()
         );
@@ -5483,6 +5522,7 @@ mod tests {
                 proxy_fallback: false,
                 af_unix_mediation: false,
                 proc_comm_notify: false,
+                record_denied_opens: false,
             }
             .child_requires_dumpable()
         );
@@ -5492,6 +5532,7 @@ mod tests {
                 proxy_fallback: true,
                 af_unix_mediation: false,
                 proc_comm_notify: false,
+                record_denied_opens: false,
             }
             .child_requires_dumpable()
         );
@@ -5501,6 +5542,7 @@ mod tests {
                 proxy_fallback: true,
                 af_unix_mediation: false,
                 proc_comm_notify: false,
+                record_denied_opens: false,
             }
             .child_requires_dumpable()
         );
@@ -5510,9 +5552,26 @@ mod tests {
                 proxy_fallback: false,
                 af_unix_mediation: false,
                 proc_comm_notify: true,
+                record_denied_opens: false,
             }
             .child_requires_dumpable()
         );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn test_linux_denied_open_recording_needs_openat_notify_only() {
+        let policy = SeccompPolicy {
+            capability_elevation: false,
+            proxy_fallback: false,
+            af_unix_mediation: false,
+            proc_comm_notify: false,
+            record_denied_opens: true,
+        };
+
+        assert!(policy.needs_openat_notify());
+        assert!(!policy.needs_network_notify());
+        assert!(policy.child_requires_dumpable());
     }
 
     #[cfg(target_os = "linux")]
@@ -5523,6 +5582,7 @@ mod tests {
             proxy_fallback: true,
             af_unix_mediation: false,
             proc_comm_notify: false,
+            record_denied_opens: false,
         };
 
         assert!(policy.needs_openat_notify());
@@ -6300,6 +6360,7 @@ mod tests {
                 proxy_fallback: true,
                 af_unix_mediation: false,
                 proc_comm_notify: false,
+                record_denied_opens: false,
             },
             #[cfg(any(target_os = "linux", target_os = "macos"))]
             tool_sandbox_runtime: None,
@@ -6434,6 +6495,7 @@ mod tests {
                 proxy_fallback: true,
                 af_unix_mediation: false,
                 proc_comm_notify: false,
+                record_denied_opens: false,
             },
             #[cfg(any(target_os = "linux", target_os = "macos"))]
             tool_sandbox_runtime: None,
@@ -6534,6 +6596,7 @@ mod tests {
                 proxy_fallback: true,
                 af_unix_mediation: false,
                 proc_comm_notify: false,
+                record_denied_opens: false,
             },
             #[cfg(any(target_os = "linux", target_os = "macos"))]
             tool_sandbox_runtime: None,
@@ -6665,6 +6728,7 @@ mod tests {
                 proxy_fallback: true,
                 af_unix_mediation: false,
                 proc_comm_notify: false,
+                record_denied_opens: false,
             },
             #[cfg(any(target_os = "linux", target_os = "macos"))]
             tool_sandbox_runtime: None,
@@ -6725,6 +6789,7 @@ mod tests {
                 proxy_fallback: false,
                 af_unix_mediation: false,
                 proc_comm_notify: false,
+                record_denied_opens: false,
             },
             #[cfg(any(target_os = "linux", target_os = "macos"))]
             tool_sandbox_runtime: None,
@@ -6801,6 +6866,7 @@ mod tests {
                 proxy_fallback: true,
                 af_unix_mediation: false,
                 proc_comm_notify: false,
+                record_denied_opens: false,
             },
             #[cfg(any(target_os = "linux", target_os = "macos"))]
             tool_sandbox_runtime: None,
@@ -6838,6 +6904,7 @@ mod tests {
                 proxy_fallback: true,
                 af_unix_mediation: false,
                 proc_comm_notify: false,
+                record_denied_opens: false,
             },
             #[cfg(any(target_os = "linux", target_os = "macos"))]
             tool_sandbox_runtime: None,
@@ -6894,6 +6961,7 @@ mod tests {
                 proxy_fallback: true,
                 af_unix_mediation: false,
                 proc_comm_notify: false,
+                record_denied_opens: false,
             },
             #[cfg(any(target_os = "linux", target_os = "macos"))]
             tool_sandbox_runtime: None,
@@ -7055,6 +7123,7 @@ mod tests {
                 proxy_fallback: true,
                 af_unix_mediation: false,
                 proc_comm_notify: false,
+                record_denied_opens: false,
             },
             #[cfg(any(target_os = "linux", target_os = "macos"))]
             tool_sandbox_runtime: None,
@@ -7120,6 +7189,7 @@ mod tests {
                 proxy_fallback: true,
                 af_unix_mediation: false,
                 proc_comm_notify: false,
+                record_denied_opens: false,
             },
             #[cfg(any(target_os = "linux", target_os = "macos"))]
             tool_sandbox_runtime: None,
@@ -7174,6 +7244,7 @@ mod tests {
                 proxy_fallback: true,
                 af_unix_mediation: false,
                 proc_comm_notify: false,
+                record_denied_opens: false,
             },
             #[cfg(any(target_os = "linux", target_os = "macos"))]
             tool_sandbox_runtime: None,
@@ -7247,6 +7318,7 @@ mod tests {
                 proxy_fallback: true,
                 af_unix_mediation: false,
                 proc_comm_notify: false,
+                record_denied_opens: false,
             },
             #[cfg(any(target_os = "linux", target_os = "macos"))]
             tool_sandbox_runtime: None,

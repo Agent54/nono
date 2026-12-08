@@ -1,15 +1,19 @@
-//! Denied-paths review while the command is still running (macOS).
+//! Denied-paths review while the command is still running.
 //!
-//! Seatbelt denies an operation on the spot, so a denial cannot wait for an
-//! answer. What can happen live is the review: shortly after denials stop
+//! The sandbox denies an operation on the spot, so a denial cannot wait for
+//! an answer. What can happen live is the review: shortly after denials stop
 //! arriving, the new ones are sent to the review webhook as one batch, and
-//! whatever is granted is saved to the profile. Because a running sandbox
-//! cannot be widened, nono then offers to restart the command; accepting it
-//! stops the command and starts it again with the updated profile. The
+//! whatever is granted is saved to the profile. A running sandbox cannot be
+//! widened, so `restart_offer` then offers to start the command again. The
 //! review at exit only covers items no batch has sent yet.
+//!
+//! Denials come from the supervisor's records on every platform (on Linux it
+//! sees each denied open; see `SeccompPolicy::record_denied_opens`) and, on
+//! macOS, from the Seatbelt denials in the unified log.
 
 use crate::approval_runtime::ReviewWebhook;
 use crate::exec_strategy::ProfileSaveOffer;
+#[cfg(target_os = "macos")]
 use crate::sandbox_log::LiveViolations;
 use nono::CapabilitySet;
 use std::collections::BTreeSet;
@@ -27,23 +31,36 @@ const POLL_INTERVAL: Duration = Duration::from_millis(500);
 const SETTLE_TIME: Duration = Duration::from_secs(2);
 /// Wait before trying again after the webhook failed.
 const FAILURE_BACKOFF: Duration = Duration::from_secs(30);
-/// Time the command gets to exit after SIGTERM before it is killed.
-const RESTART_GRACE: Duration = Duration::from_secs(5);
 
 /// What the reviewer needs from the session, owned so it can run on its
 /// own thread.
 pub(crate) struct LiveReviewContext {
     pub(crate) webhook: ReviewWebhook,
-    pub(crate) violations: LiveViolations,
+    #[cfg(target_os = "macos")]
+    pub(crate) violations: Option<LiveViolations>,
     pub(crate) caps: CapabilitySet,
     pub(crate) command: Vec<OsString>,
     pub(crate) compared_profile: Option<String>,
     pub(crate) ignored_denial_paths: Vec<PathBuf>,
+    #[cfg(target_os = "macos")]
     pub(crate) suppressed_operations: Vec<String>,
     pub(crate) session_id: Option<String>,
-    /// The sandboxed command, signalled only while `child_done` is false.
-    pub(crate) child_pid: i32,
     pub(crate) child_done: Arc<AtomicBool>,
+}
+
+impl LiveReviewContext {
+    /// Sandbox log denials seen so far (macOS only).
+    fn sandbox_violations(&self) -> Vec<nono::SandboxViolation> {
+        #[cfg(target_os = "macos")]
+        if let Some(violations) = self.violations.as_ref() {
+            return violations
+                .agent()
+                .into_iter()
+                .filter(|v| !self.suppressed_operations.contains(&v.operation))
+                .collect();
+        }
+        Vec::new()
+    }
 }
 
 pub(crate) struct LiveReview {
@@ -104,8 +121,6 @@ fn run(context: &Arc<LiveReviewContext>, stop: &AtomicBool, reviewed: &Mutex<BTr
     let mut seen_count = 0usize;
     let mut last_change = Instant::now();
     let mut retry_after: Option<Instant> = None;
-    let offered_updates = Arc::new(Mutex::new(0u64));
-    let offer_open = Arc::new(AtomicBool::new(false));
     while !stop.load(Ordering::SeqCst) {
         std::thread::sleep(POLL_INTERVAL);
         // Once the command has exited the exit review takes over, so no new
@@ -113,15 +128,11 @@ fn run(context: &Arc<LiveReviewContext>, stop: &AtomicBool, reviewed: &Mutex<BTr
         if context.child_done.load(Ordering::SeqCst) {
             break;
         }
-        maybe_offer_restart(context, &offered_updates, &offer_open);
-        let violations: Vec<nono::SandboxViolation> = context
-            .violations
-            .agent()
-            .into_iter()
-            .filter(|v| !context.suppressed_operations.contains(&v.operation))
-            .collect();
-        if violations.len() != seen_count {
-            seen_count = violations.len();
+        let denials = crate::exec_strategy::live_denials();
+        let violations = context.sandbox_violations();
+        let count = denials.len().saturating_add(violations.len());
+        if count != seen_count {
+            seen_count = count;
             last_change = Instant::now();
             continue;
         }
@@ -133,7 +144,7 @@ fn run(context: &Arc<LiveReviewContext>, stop: &AtomicBool, reviewed: &Mutex<BTr
         }
 
         let explanations =
-            crate::exec_strategy::build_policy_explanations(&[], &violations, &context.caps);
+            crate::exec_strategy::build_policy_explanations(&denials, &violations, &context.caps);
         let observation = crate::diagnostic::ErrorObservation::default();
         let offer = ProfileSaveOffer {
             policy_explanations: &explanations,
@@ -154,83 +165,11 @@ fn run(context: &Arc<LiveReviewContext>, stop: &AtomicBool, reviewed: &Mutex<BTr
             Ok(()) => {
                 sent_count = seen_count;
                 retry_after = None;
-                maybe_offer_restart(context, &offered_updates, &offer_open);
             }
             Err(e) => {
                 tracing::warn!("live denied-paths review failed, retrying later: {e}");
                 retry_after = Instant::now().checked_add(FAILURE_BACKOFF);
             }
-        }
-    }
-}
-
-/// After a review saved new grants, put one restart offer in front of the
-/// reviewer (never more than one open at a time). It runs on its own thread
-/// so new denials keep being reviewed while it waits, and it is abandoned
-/// when the command exits.
-fn maybe_offer_restart(
-    context: &Arc<LiveReviewContext>,
-    offered_updates: &Arc<Mutex<u64>>,
-    offer_open: &Arc<AtomicBool>,
-) {
-    let updates = crate::restart::profile_update_count();
-    {
-        let offered = offered_updates.lock().unwrap_or_else(|e| e.into_inner());
-        if updates == *offered || offer_open.load(Ordering::SeqCst) {
-            return;
-        }
-    }
-    *offered_updates.lock().unwrap_or_else(|e| e.into_inner()) = updates;
-    offer_open.store(true, Ordering::SeqCst);
-    let context = Arc::clone(context);
-    let offer_open = Arc::clone(offer_open);
-    let spawned = std::thread::Builder::new()
-        .name("nono-restart-offer".to_string())
-        .spawn(move || {
-            let restart = crate::profile_save_runtime::offer_restart(
-                &context.webhook,
-                context.session_id.as_deref(),
-                &context.command,
-                context.compared_profile.as_deref(),
-                || context.child_done.load(Ordering::SeqCst),
-            );
-            offer_open.store(false, Ordering::SeqCst);
-            if restart {
-                restart_command(&context);
-            }
-        });
-    if let Err(e) = spawned {
-        tracing::warn!("restart offer is off: {e}");
-    }
-}
-
-/// Ask nono to restart once the command exits, then stop the command:
-/// SIGTERM to its process group, SIGKILL after a grace period. Signals are
-/// sent only while the command has not been reaped, so its pid cannot have
-/// been reused.
-fn restart_command(context: &LiveReviewContext) {
-    use nix::sys::signal::{Signal, kill, killpg};
-    use nix::unistd::Pid;
-
-    if context.child_done.load(Ordering::SeqCst) {
-        return;
-    }
-    crate::restart::request();
-    let pid = Pid::from_raw(context.child_pid);
-    for signal in [Signal::SIGTERM, Signal::SIGKILL] {
-        if context.child_done.load(Ordering::SeqCst) {
-            return;
-        }
-        // The command leads its own process group when it has a terminal;
-        // otherwise only the process itself is signalled.
-        let _ = killpg(pid, signal);
-        let _ = kill(pid, signal);
-        let started = Instant::now();
-        while started.elapsed() < RESTART_GRACE {
-            if context.child_done.load(Ordering::SeqCst) {
-                return;
-            }
-            std::thread::sleep(Duration::from_millis(100));
         }
     }
 }

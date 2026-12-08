@@ -787,7 +787,9 @@ fn handle_received_filesystem_notification(
                 reason: DenialReason::PolicyBlocked,
             },
         );
-        let _ = deny_notif(notify_fd, notif.id);
+        // EACCES is what Landlock returns for the same open, so recording
+        // denials for the review does not change what the program sees.
+        let _ = respond_notif_errno(notify_fd, notif.id, libc::EACCES);
         return Ok(());
     }
 
@@ -2425,6 +2427,7 @@ mod tests {
                     proxy_fallback: true,
                     af_unix_mediation: true,
                     proc_comm_notify: false,
+                    record_denied_opens: false,
                 },
                 tool_sandbox_runtime: None,
             }
@@ -2443,6 +2446,7 @@ mod tests {
                 proxy_fallback: true,
                 af_unix_mediation: false,
                 proc_comm_notify: false,
+                record_denied_opens: false,
             };
             config
         }
@@ -2588,6 +2592,7 @@ mod tests {
                 proxy_fallback: false,
                 af_unix_mediation: true,
                 proc_comm_notify: false,
+                record_denied_opens: false,
             };
             config
         }
@@ -3297,6 +3302,7 @@ mod tests {
                 proxy_fallback,
                 af_unix_mediation,
                 proc_comm_notify: false,
+                record_denied_opens: false,
             };
             let unix = libc::AF_UNIX as u16;
             let inet = libc::AF_INET as u16;
@@ -3782,6 +3788,7 @@ mod concurrent_approval_tests {
                 proxy_fallback: false,
                 af_unix_mediation: false,
                 proc_comm_notify: false,
+                record_denied_opens: false,
             },
             proxy_port: 0,
             proxy_bind_ports: vec![],

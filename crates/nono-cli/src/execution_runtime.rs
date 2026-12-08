@@ -773,6 +773,22 @@ pub(crate) fn execute_sandboxed(plan: LaunchPlan) -> Result<()> {
         ));
     }
 
+    // Landlock leaves no record of what it denied, so the denied-paths review
+    // only hears about a denied file if the supervisor sees the open.
+    #[cfg(target_os = "linux")]
+    let record_denied_opens = flags.denial_review.is_some()
+        && !flags.no_diagnostics
+        && !flags.silent
+        && if nono::sandbox::is_wsl2() {
+            crate::output::print_warning(
+                "WSL2: seccomp user notification is unavailable, so denied files cannot be \
+                 sent to the review webhook. Only network and command approvals reach it.",
+            );
+            false
+        } else {
+            true
+        };
+
     #[cfg(target_os = "linux")]
     if flags.proc_comm_notify && nono::sandbox::is_wsl2() {
         return Err(NonoError::SandboxInit(
@@ -829,6 +845,7 @@ pub(crate) fn execute_sandboxed(plan: LaunchPlan) -> Result<()> {
             proxy_fallback: seccomp_proxy_fallback,
             af_unix_mediation: flags.af_unix_mediation.is_pathname(),
             proc_comm_notify: flags.proc_comm_notify,
+            record_denied_opens,
         },
         #[cfg(target_os = "linux")]
         sandbox_policy: flags.sandbox_policy,

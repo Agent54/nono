@@ -38,7 +38,6 @@ mod jsonc;
 mod launch_runtime;
 #[cfg(target_os = "linux")]
 mod lineage_cgroup;
-#[cfg(target_os = "macos")]
 mod live_review;
 mod login_cmd;
 mod login_enrollment;
@@ -76,6 +75,7 @@ mod remote_run;
 #[cfg(target_os = "linux")]
 mod resource_cgroup;
 mod restart;
+mod restart_offer;
 mod rollback_commands;
 mod rollback_preflight;
 mod rollback_runtime;

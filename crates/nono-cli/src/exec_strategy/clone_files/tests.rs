@@ -71,6 +71,7 @@ fn config(caps: &CapabilitySet, filesystem: bool, proxy: bool) -> ExecConfig<'_>
             proxy_fallback: proxy,
             af_unix_mediation: true,
             proc_comm_notify: filesystem,
+            record_denied_opens: false,
         },
         sandbox_policy: LinuxSandboxPolicy::Auto,
         namespaces: None,
